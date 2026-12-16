@@ -10,10 +10,12 @@ las tres.
 
 ![Logo](assets/logo.svg)
 
-## Estado honesto: v1
+## Estado honesto: v2 (paquete de mejora)
 
-Esto es la **base jugable** de la versión definitiva, no un AAA. Lo que ya es
-real y lo que todavía es estilizado:
+La v1 fue la base jugable; la **v2** es el paquete completo de mejora pedido
+después de publicar en web: edificios y aspecto, personajes y animaciones, y
+gameplay. Sigue sin ser un AAA. Lo que ya es real y lo que todavía es
+estilizado:
 
 **Real**
 - Calles con nombre, red viaria, ríos (Guadalope y Guadalopillo), huerta y
@@ -39,9 +41,20 @@ real y lo que todavía es estilizado:
   huellas OSM; se indica aquí y en los créditos del juego.
 - Alcañiz (NE) y Andorra (NO) son distritos OSM reales pero a **distancia
   comprimida** (~3 km en vez de 15–18 km), unidos por carreteras de enlace.
-- Personajes low-poly de primitivas, interiores solo insinuados (kebabs y
-  laboratorio con frente abierto), tráfico cinemático por la red real,
-  peatones por rutas simples, policía básica.
+- Personajes low-poly articulados de primitivas con animación procedural,
+  tráfico cinemático por la red real y peatones por rutas simples con esquiva.
+- **Novedades v2**: alturas de pueblo (2–3 plantas), tejados a dos aguas con
+  alero, balcones/persianas/toldos/ropa tendida, rótulos de comercios, grafiti
+  del ojo, calles con bancos/contenedores/pasos de cebra/terrazas/fuentes y
+  coches aparcados, materiales PBR procedurales mejorados, emblemáticos más
+  reconocibles (espadaña de la Esperanza, Ayuntamiento, Centro Buñuel,
+  colegiata y castillo de Alcañiz), personajes emblemáticos distinguibles con
+  gestos y perros, vehículos con variantes y faros/sirena, **9 interiores
+  visitables** (iglesia, Centro Buñuel/cine, bar, casa con garaje, 3 kebabs,
+  laboratorio y Museo Minero), delitos con testigos y botín (carterismo,
+  atraco, vandalismo, robo de coche ocupado), trabajos y actividades (turno
+  de palets, pesca, bombo, petanca, fotos, carrera de aros) y diario de
+  progreso. Nadar/barca sigue fuera: el agua es una cinta visual sin volumen.
 - Sin verificación visual en la máquina de construcción (headless, sin GPU):
   el aspecto final hay que juzgarlo en un PC/móvil real.
 
@@ -77,6 +90,9 @@ real y lo que todavía es estilizado:
 | **E** | Acción contextual: hablar, subir/bajar del coche, máquinas, kebab… |
 | F | Puñetazo |
 | G | Sirena en la patrulla |
+| H | Claxon |
+| L | Faros (conduciendo) |
+| V | Saludar |
 | Tab o M | Mapa y teletransporte por etiquetas |
 | J | Mostrar/ocultar objetivo |
 | N | Música sí/no |
@@ -146,7 +162,8 @@ assets/logo.svg         Logo original de Buñuel City
 
 ## Roadmap hacia la «definitiva»
 
-1. **Cartografía**: huellas de vivienda reales completas (Catastro INSPIRE
+1. **Agua jugable**: nadar y barca en embalse/río con volumen de agua real.
+2. **Cartografía**: huellas de vivienda reales completas (Catastro INSPIRE
    como complemento a OSM), alturas por planta, tejados a dos aguas desde la
    huella, relieve del terreno (MDT) con el Monte Calvario y el embalse.
 2. **Gráficos**: texturas fotográficas/PBR por tipo de fachada, decals de

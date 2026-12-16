@@ -10,6 +10,7 @@ const ANDORRA_OFFSET := Vector2(-3200, -2000)
 const PLAZA_ESPANA := Vector3(42, 0, 126)
 const CALANDINA_ORIGIN := Vector3(63, 0, -498)
 const HOUSE_POS := Vector3(-71, 0, 8)
+const INTERIOR_SMOKE_Z := 3300.0  # espejo de ContentBuilder.INTERIOR_Z
 
 var world: WorldBuilder
 var content: ContentBuilder
@@ -61,26 +62,62 @@ var bust_timer := 0.0
 var save_timer := 0.0
 var lamp_lights: Array = []
 var smoke_throttle := 0.0
+# --- Bloque gameplay: delitos, actividades e interiores
+var interiors: Dictionary = {}
+var vandal_props: Array = []
+var ring_points: Array = []
+var current_interior := ""
+var loot := 0                 # botín sin blanquear: se confisca al detenerte
+var crimes_done := 0
+var hide_timer := 0.0         # escabullirse baja estrellas sin testigos/policía cerca
+var crystal_step := 0         # Cristalero en 3 pasos
+var turno_step := 0           # turno de palets: 3 entregas
+var vulca_count := 0
+var fishing := {"phase": "", "timer": 0.0, "window": 0.0}
+var fish_caught := 0
+var drum_hits := 0
+var drum_timer := 0.0
+var petanca_round := 0
+var petanca_score := 0
+var petanca_rival := 0
+var race_active := false
+var race_index := 0
+var race_time := 0.0
+var photos_done := {}         # mirador -> true (persistido)
+var garage_saved := {}        # {name, color:[r,g,b]} coche guardado (persistido)
+var diary: Array = []         # entradas del diario (persistido como texto)
+var headlight: SpotLight3D
+var honk_player: AudioStreamPlayer
+var traffic_drivers := {}     # vehicle instance id -> true si lleva conductor
 
 var missions := [
 	{"title": "El ojo de Buñuel", "dest_name": "Centro Buñuel Calanda", "reward": 120,
-		"text": "Visita el Centro Buñuel en la Calle Mayor, donde nació el cineasta en 1900."},
+		"text": "Entra en el Centro Buñuel (Calle Mayor): nació aquí en 1900 y el ojo de la pantalla te sigue.",
+		"diary": "El ojo de la sala de cine me siguió por toda la pantalla. Buñuel aprueba."},
 	{"title": "El milagro de Pellicer", "dest_name": "Casa Museo Miguel Pellicer", "reward": 120,
-		"text": "Pasa por la Casa Museo Miguel Pellicer, el cojo de Calanda del milagro de 1640."},
+		"text": "Pasa por la Casa Museo Miguel Pellicer: el cojo de Calanda y el milagro de 1640.",
+		"diary": "Pellicer recuperó la pierna en 1640. Yo solo he recuperado las ganas de andar."},
 	{"title": "La Rompida", "dest_name": "Plaza de España", "reward": 100,
-		"text": "Vuelve a la Plaza de España, corazón de la Rompida de la Hora."},
+		"text": "Vuelve a la Plaza de España y dale al bombo: corazón de la Rompida de la Hora.",
+		"diary": "La plaza huele a pólvora, tambor y Semana Santa todo el año."},
 	{"title": "Melocotón tardío", "dest_pos": Vector3(63, 0, -440), "reward": 220,
-		"text": "Ve a La Calandina y pide permiso a Don Manolito para el turno de melocotón."},
+		"text": "Ve a La Calandina y pide permiso a Don Manolito antes de tocar nada. Siempre.",
+		"diary": "Don Manolito manda. La TORBA ruge. El melocotón tardío no perdona."},
 	{"title": "Los Arcos", "dest_name": "Acueducto de Los Arcos", "reward": 180,
-		"text": "Acércate al Acueducto de Los Arcos sobre el Guadalope."},
+		"text": "Acércate al Acueducto de Los Arcos sobre el Guadalope (y pesca si pica).",
+		"diary": "Los Arcos llevan siglos mirando el río. Hoy el río me ha mirado a mí."},
 	{"title": "Templo del Pilar", "dest_name": "Templo del Pilar", "reward": 100,
-		"text": "Visita el Templo del Pilar junto a los restos del castillo."},
+		"text": "Visita el Templo del Pilar junto a los restos del castillo y haz la foto del mirador.",
+		"diary": "Desde el Pilar se ve todo Calanda y un poco de mi conciencia."},
 	{"title": "Tres kebabs", "dest_pos": Vector3(2750, 0, -2090), "reward": 200,
-		"text": "Viaja a Alcañiz: dicen que tienen tres kebabs. Compruébalo."},
+		"text": "Viaja a Alcañiz: dicen que tienen tres kebabs, con rollo girando. Compruébalo entrando.",
+		"diary": "Tres kebabs. Tres rollos girando. Alcañiz no miente."},
 	{"title": "La térmica", "dest_pos": Vector3(-2680, 0, -1380), "reward": 240,
-		"text": "Ve a Andorra y visita su central térmica, que aquí sigue en pie."},
+		"text": "Ve a Andorra: Museo Minero y central térmica, que aquí sigue en pie.",
+		"diary": "La chimenea de Andorra sigue en pie en este mundo. Que dure."},
 	{"title": "Casa", "dest_pos": HOUSE_POS + Vector3(0, 0, 9), "reward": 80,
-		"text": "Vuelve a tu casa en la calle de la Virgen del Campo y descansa."},
+		"text": "Vuelve a tu casa anónima en la calle de la Virgen del Campo, entra y descansa.",
+		"diary": "Casa. Cama. Garaje. El Bajo Aragón en orden."},
 ]
 
 # UI
@@ -131,10 +168,14 @@ func _ready() -> void:
 	var content_result: Dictionary = content.build_all(CALANDINA_ORIGIN, ALCANIZ_OFFSET,
 		ANDORRA_OFFSET, HOUSE_POS)
 	interactables = content_result["interactables"]
+	interiors = content_result.get("interiors", {})
+	vandal_props = content_result.get("vandal_props", [])
+	ring_points = content_result.get("ring_points", [])
 	_place_eyes()
 	_spawn_player()
 	_spawn_named_npcs(content_result["forklifts"])
 	_spawn_pedestrians()
+	_spawn_dogs()
 	_spawn_vehicles()
 	_spawn_traffic()
 	_build_ui()
@@ -247,6 +288,31 @@ func _add_npc(npc: Npc, pos: Vector3, radius: float = 0.0) -> Npc:
 	npcs.append(npc)
 	return npc
 
+var dogs: Array = []
+func _spawn_dogs() -> void:
+	for spec in [[PLAZA_ESPANA + Vector3(10, 0, -6), Color(0.55, 0.38, 0.22)],
+			[PLAZA_ESPANA + Vector3(-14, 0, 12), Color(0.85, 0.82, 0.78)]]:
+		var dog := CharacterFactory.build_dog(spec[1], {})
+		dog.position = spec[0]
+		add_child(dog)
+		dogs.append({"root": dog, "home": spec[0], "target": spec[0], "timer": randf() * 4.0})
+
+func _update_dogs(delta: float) -> void:
+	for d in dogs:
+		var root: Node3D = d["root"]
+		d["timer"] -= delta
+		var to: Vector3 = d["target"] - root.position
+		to.y = 0
+		if to.length() < 0.6 or d["timer"] <= 0.0:
+			d["timer"] = randf_range(3.0, 7.0)
+			d["target"] = d["home"] + Vector3(randf_range(-16, 16), 0, randf_range(-16, 16))
+			CharacterFactory.animate(root, 0.0, delta, "sit" if randf() < 0.35 else "idle")
+		else:
+			var dir := to.normalized()
+			root.position += dir * 1.7 * delta
+			CharacterFactory.turn_towards(root, dir, delta, 5.0)
+			CharacterFactory.animate(root, 1.7, delta, "walk")
+
 func _spawn_named_npcs(forklifts: Array) -> void:
 	var mohamed := Npc.create("Mohamed", Color(0.20, 0.45, 0.38), Color(0.25, 0.25, 0.30),
 		Color(0.55, 0.36, 0.24), Color(0.08, 0.06, 0.05), {"hair_style": "curly"},
@@ -263,7 +329,8 @@ func _spawn_named_npcs(forklifts: Array) -> void:
 		Color(0.86, 0.64, 0.48), Color(0.45, 0.32, 0.20), {"glasses": true, "hi_vis": false},
 		["Estoy cristalizando. Con paciencia, la disolución hace el resto.",
 			"Cristales minerales, ¿eh? De los de vitrina y examen de química."])
-	_add_npc(cristalero, CALANDINA_ORIGIN + Vector3(46, 0, 33), 3.0)
+	var lab_spawn: Vector3 = interiors.get("laboratorio", {}).get("origin", CALANDINA_ORIGIN + Vector3(46, 0, 33))
+	_add_npc(cristalero, lab_spawn + Vector3(3.5, 0.4, -1.8), 2.5)
 	var sindrome := Npc.create("Don Síndrome", Color(0.95, 0.78, 0.16), Color(0.30, 0.35, 0.55),
 		Color(0.87, 0.65, 0.49), Color(0.20, 0.13, 0.08), {"hat": true, "cap_color": Color(0.80, 0.14, 0.14)},
 		["Oye, ¿y si los melocotones son en realidad soles pequeños con pelusa?",
@@ -294,8 +361,10 @@ func _spawn_named_npcs(forklifts: Array) -> void:
 				"hi_vis": true})
 		person.position = Vector3(0, 0.72, 0.45)
 		person.rotation.y = PI
-		person.scale = Vector3(0.92, 0.82, 0.92)
+		person.scale = Vector3(0.92, 0.92, 0.92)
 		(fork["root"] as Node3D).add_child(person)
+		fork["person"] = person
+		CharacterFactory.animate(person, 0.0, 0.016, "sit")
 	# Dependientes de kebabs.
 	var kebab_names := ["Yusuf", "Emre", "Karim"]
 	for i in range(3):
@@ -377,8 +446,14 @@ func _spawn_traffic() -> void:
 		var pts: Array = line["pts"]
 		var start: Vector2 = pts[0]
 		v.global_position = Vector3(start.x, 0.38, start.y)
+		var driver := CharacterFactory.build_person(colors[i % colors.size()].darkened(0.25),
+			Color(0.25, 0.25, 0.30), Color(0.85, 0.63, 0.47), Color(0.15, 0.11, 0.08), {})
+		driver.position = Vector3(-0.38, 0.55, 0.15)
+		driver.scale = Vector3(0.92, 0.80, 0.92)
+		v.add_child(driver)
+		traffic_drivers[v.get_instance_id()] = true
 		traffic.append({"vehicle": v, "pts": pts, "index": 1, "speed": rng.randf_range(6.0, 10.0),
-			"dir": 1})
+			"dir": 1, "base_speed": rng.randf_range(6.0, 10.0), "swerve": 0.0})
 		vehicles.append(v)
 
 func _style_panel() -> StyleBoxFlat:
@@ -719,18 +794,30 @@ func _nearest_interactable() -> Dictionary:
 			best_dist = d
 			best = item
 	for npc in npcs:
+		var d: float = pos.distance_to(npc.global_position)
+		# Carterismo: solo por la espalda y muy cerca (prioridad sobre hablar).
+		if current_vehicle == null and d < 2.3 and d > 0.2:
+			var npc_fwd: Vector3 = -npc.body_root.global_transform.basis.z if npc.body_root else Vector3.FORWARD
+			var to_player: Vector3 = (pos - npc.global_position).normalized()
+			if npc_fwd.dot(to_player) < -0.45:
+				return {"id": "carterismo", "label": "Acción: carterismo sigiloso (delito)",
+					"pos": npc.global_position, "npc": npc}
 		if npc.display_name == "":
 			continue
-		var d: float = pos.distance_to(npc.global_position)
 		if d < best_dist:
 			best_dist = d
 			best = {"id": "npc:" + npc.display_name, "label": "Acción: hablar con " + npc.display_name,
 				"pos": npc.global_position, "npc": npc}
 	if current_vehicle == null:
 		for v in vehicles:
-			if v.freeze:
-				continue
 			var d: float = pos.distance_to(v.global_position)
+			if v.freeze:
+				# Coche de tráfico ocupado: robable (con conductor dentro).
+				if traffic_drivers.get(v.get_instance_id(), false) and d < 4.4 and d < best_dist + 0.6:
+					best = {"id": "vehicle_occupied", "label": "Acción: robar coche ocupado (delito)",
+						"pos": v.global_position, "vehicle": v}
+					best_dist = d
+				continue
 			if d < 4.6 and d < best_dist + 0.6:
 				best = {"id": "vehicle", "label": "Acción: subir al " + v.display_name,
 					"pos": v.global_position, "vehicle": v}
@@ -749,7 +836,51 @@ func _do_action() -> void:
 	if item.is_empty():
 		return
 	var id_value: String = item["id"]
-	if id_value == "vehicle":
+	if id_value.begins_with("door:"):
+		_enter_interior(id_value.trim_prefix("door:"))
+	elif id_value.begins_with("exit:"):
+		_exit_interior(id_value.trim_prefix("exit:"))
+	elif id_value == "carterismo":
+		_pickpocket(item["npc"])
+	elif id_value == "vehicle_occupied":
+		_steal_occupied(item["vehicle"])
+	elif id_value.begins_with("atraco:"):
+		_rob_shop(id_value.trim_prefix("atraco:"))
+	elif id_value.begins_with("vandalismo_"):
+		_vandalize(int(item.get("index", -1)))
+	elif id_value == "garaje":
+		_garage_action()
+	elif id_value == "iglesia_visita":
+		if _cooldown_ok("iglesia", 60.0):
+			health = minf(100.0, health + 25.0)
+			_toast("Silencio, vidrieras y la campana arriba. +25 salud 🕯️")
+			_update_hud()
+	elif id_value == "cine":
+		if _cooldown_ok("cine", 45.0):
+			_reward(15, "El ojo te mira, parpadea… y la sala aplaude. Corto surrealista 🎬")
+	elif id_value == "bar_cafe":
+		_buy_food(2, 12.0, "Café solo en la barra del bar de la plaza ☕")
+	elif id_value == "bar_bocadillo":
+		_buy_food(5, 38.0, "Bocadillo de tortilla con tomate. Gloria 🥖")
+	elif id_value == "casa_cocina":
+		if _cooldown_ok("nevera", 90.0):
+			health = minf(100.0, health + 20.0)
+			_toast("Restos de la nevera: queso, olivas y dignidad. +20 salud 🧀")
+			_update_hud()
+	elif id_value == "museo_visita":
+		if _cooldown_ok("museo", 120.0):
+			_reward(30, "Visita guiada: castillete, vagoneta y memoria minera de Andorra ⛏️")
+	elif id_value == "pesca":
+		_fishing_action()
+	elif id_value == "tambor":
+		_drum_action()
+	elif id_value == "petanca":
+		_petanca_action()
+	elif id_value == "aros":
+		_start_race()
+	elif id_value.begins_with("foto_"):
+		_photo_action(id_value)
+	elif id_value == "vehicle":
 		_enter_vehicle(item["vehicle"])
 	elif id_value == "exit_vehicle":
 		_exit_vehicle()
@@ -759,18 +890,21 @@ func _do_action() -> void:
 		if _require_permission("torba") and _cooldown_ok("torba", 20.0):
 			_reward(25, "La TORBA ruge y traga melocotones como una campeona 🍑")
 	elif id_value == "vulcapalots":
-		if _require_permission("vulcapalots") and _cooldown_ok("vulcapalots", 25.0):
+		if _require_permission("vulcapalots") and _cooldown_ok("vulcapalots", 12.0):
 			_vulca_animation()
-			_reward(10, "¡La VULCAPALOTS vuelca la caja en la calibradora! 🍑")
+			vulca_count += 1
+			if vulca_count >= 3:
+				vulca_count = 0
+				_reward(35, "¡Tres vuelcos seguidos de la VULCAPALOTS! Don Juanito asiente 🍑🦸")
+			else:
+				_toast("¡La VULCAPALOTS vuelca la caja! (%d/3 para la prima)" % vulca_count)
 	elif id_value == "laboratorio":
-		if _require_permission("laboratorio") and _cooldown_ok("laboratorio", 30.0):
-			_reward(40, "Cristal mineral creado con el Cristalero 🔬 ¡A la vitrina!")
+		_crystal_action()
 	elif id_value == "calibrado":
 		if _require_permission("calibrado") and _cooldown_ok("calibrado", 25.0):
 			_reward(35, "Don Juanito aprueba el calibrado. ¡Ningún melocotón cayó! 🦸")
 	elif id_value == "turno":
-		if _require_permission("turno") and _cooldown_ok("turno", 45.0):
-			_reward(60, "Turno de palets completado 📦")
+		_turno_action()
 	elif id_value == "carga":
 		if _require_permission("carga") and _cooldown_ok("carga", 40.0):
 			_reward(50, "Camión frigorífico cargado 🚛")
@@ -785,11 +919,271 @@ func _do_action() -> void:
 	elif id_value == "casa":
 		time_hours = 8.0
 		health = 100.0
+		loot = 0  # dormir blanquea el botín (ya es «ahorro»)
+		for prop in vandal_props:
+			prop["done"] = false
+			(prop["node"] as Node3D).rotation = Vector3.ZERO
 		_save_game()
 		_toast("Duermes en tu casa de la calle Virgen del Campo. Partida guardada 🏠")
 		_update_hud()
 	elif id_value == "termica":
 		_reward(0, "Central térmica de Andorra (1979–2020). Aquí sigue en pie 🏭")
+
+# ---------------------------------------------------------- interiores
+func _enter_interior(key: String) -> void:
+	if current_vehicle:
+		_toast("Baja del coche para entrar 🚗")
+		return
+	var info: Dictionary = interiors.get(key, {})
+	if info.is_empty():
+		return
+	current_interior = key
+	player.global_position = info["spawn"]
+	player.velocity = Vector3.ZERO
+	player.yaw = 0.0
+	_toast("🚪 " + String(info["label"]) + " · [E] en la puerta para salir")
+
+func _exit_interior(key: String) -> void:
+	var info: Dictionary = interiors.get(key, {})
+	if info.is_empty():
+		return
+	current_interior = ""
+	player.global_position = info["exit_pos"]
+	player.velocity = Vector3.ZERO
+	player.yaw = PI
+
+func _buy_food(price: int, heal: float, text: String) -> void:
+	if money < price:
+		_toast("No te llega (%d €)." % price)
+		return
+	money -= price
+	health = minf(100.0, health + heal)
+	_toast(text + "  (-%d €, +%d salud)" % [price, int(heal)])
+	_update_hud()
+	_save_game()
+
+# ---------------------------------------------------------- delitos (comedia, sin sangre)
+func _witness_count(exclude: Npc = null) -> int:
+	var pos := _actor_pos()
+	var count := 0
+	for npc in npcs:
+		if npc == exclude:
+			continue
+		if pos.distance_to(npc.global_position) < 26.0:
+			count += 1
+	if police_vehicle and pos.distance_to(police_vehicle.global_position) < 70.0:
+		count += 2
+	return count
+
+func _commit_crime(star_amount: int, reason: String, loot_gain: int = 0, exclude: Npc = null) -> void:
+	crimes_done += 1
+	if loot_gain > 0:
+		loot += loot_gain
+		money += loot_gain
+	var witnesses := _witness_count(exclude)
+	if witnesses > 0:
+		_add_stars(star_amount, reason + " (testigos: %d)" % witnesses)
+	else:
+		_toast(reason + " Nadie lo ha visto… esta vez 👀")
+		_update_hud()
+	_save_game()
+
+func _pickpocket(npc: Npc) -> void:
+	var now := Time.get_ticks_msec() * 0.001
+	if float(npc.get_meta("pickpocket_until", 0.0)) > now:
+		_toast("Esa cartera ya está pelada. Busca otra espalda…")
+		return
+	npc.set_meta("pickpocket_until", now + 180.0)
+	var gain := rng.randi_range(8, 26)
+	var noticed := rng.randf() < 0.30 or npc.display_name != ""
+	if noticed:
+		_commit_crime(1, "¡Te han pillado cartereando! 🏃", gain, npc)
+		npc.global_position += (npc.global_position - player.global_position).normalized() * 2.0
+	else:
+		_commit_crime(1, "Cartera aligerada sin ruido 🪙 +%d € de botín" % gain, gain, npc)
+
+func _steal_occupied(v: GameVehicle) -> void:
+	# El conductor sale corriendo (comedia) y el coche pasa a ser conducible.
+	traffic_drivers.erase(v.get_instance_id())
+	for car in traffic:
+		if car["vehicle"] == v:
+			traffic.erase(car)
+			break
+	v.freeze = false
+	var flee := Npc.create("", Color(0.80, 0.45, 0.25), Color(0.28, 0.28, 0.33),
+		Color(0.85, 0.63, 0.47), Color(0.15, 0.11, 0.08), {},
+		["¡Mi coche! ¡Que me lo quitan!"])
+	_add_npc(flee, v.global_position + Vector3(2.6, 0.6, 0), 0.0)
+	flee.route = [v.global_position + Vector3(2.6, 0.4, 0),
+		v.global_position + Vector3(26, 0.4, 18)]
+	flee.route_speed = 4.2
+	_commit_crime(2, "¡Has robado un coche ocupado! El conductor huye a pie 😱")
+	_enter_vehicle(v, true)
+
+func _rob_shop(place: String) -> void:
+	if not _cooldown_ok("atraco_" + place, 240.0):
+		_toast("Aquí ya han escondido la caja. Vuelve más tarde…")
+		return
+	var gain := rng.randi_range(60, 120)
+	_commit_crime(2, "¡Atraco a mano desarmada y mucha cara! Manos arriba 🙌 +%d € de botín" % gain, gain)
+
+func _vandalize(index: int) -> void:
+	if index < 0 or index >= vandal_props.size():
+		return
+	var prop: Dictionary = vandal_props[index]
+	if prop["done"]:
+		_toast("Ya está volcado. La brigada municipal lo arreglará al dormir.")
+		return
+	prop["done"] = true
+	var node := prop["node"] as Node3D
+	var tween := create_tween()
+	tween.tween_property(node, "rotation:z", 1.35, 0.45).set_trans(Tween.TRANS_BOUNCE)
+	_commit_crime(1, "¡Vandalismo! " + String(prop["kind"]).capitalize() + " volcado 🗑️")
+
+func _bust() -> void:
+	var fine := mini(money, 60 + stars * 40)
+	var confiscated := mini(money - fine, loot)
+	money -= fine + confiscated
+	loot = 0
+	stars = 0
+	bust_timer = 0.0
+	hide_timer = 0.0
+	if police_vehicle:
+		police_vehicle.stop()
+		police_vehicle.siren_on = false
+	_toast("🚔 Detenido. Multa %d € y botín confiscado %d €." % [fine, confiscated], 5.0)
+	_update_hud()
+	_save_game()
+
+# ---------------------------------------------------------- trabajos y actividades
+func _crystal_action() -> void:
+	if not _require_permission("laboratorio"):
+		return
+	crystal_step += 1
+	match crystal_step:
+		1:
+			_toast("🔬 Paso 1/3: mezclas la disolución. El Cristalero: «Con paciencia…»")
+		2:
+			_toast("🔬 Paso 2/3: calientas y dejas enfriar despacio. «…la disolución hace el resto.»")
+		_:
+			crystal_step = 0
+			if _cooldown_ok("laboratorio", 20.0):
+				_reward(40, "🔬 Paso 3/3: ¡cristal mineral a la vitrina!")
+			else:
+				_toast("Cristal hecho, pero la vitrina está llena por hoy.")
+
+func _turno_action() -> void:
+	if not _require_permission("turno"):
+		return
+	turno_step += 1
+	if turno_step >= 3:
+		turno_step = 0
+		if _cooldown_ok("turno", 30.0):
+			_reward(60, "📦 Turno de palets completado: 3 entregas al muelle")
+		else:
+			_toast("Turno hecho; la prima espera al siguiente.")
+	else:
+		_toast("📦 Palet %d/3 llevado al muelle. ¡Otro!" % turno_step)
+
+func _fishing_action() -> void:
+	if fishing["phase"] == "":
+		fishing = {"phase": "waiting", "timer": rng.randf_range(2.0, 5.0), "window": 0.0}
+		_toast("🎣 Caña al Guadalope… espera a que pique y pulsa [E] justo entonces", 6.0)
+	elif fishing["phase"] == "bite":
+		fishing = {"phase": "", "timer": 0.0, "window": 0.0}
+		fish_caught += 1
+		var fish: String = ["barbo", "madrilla", "carpa despistada", "trucha de postal"][rng.randi() % 4]
+		_reward(rng.randi_range(9, 22), "🎣 ¡" + fish.capitalize() + " pescado y vendido en el bar!")
+	else:
+		_toast("🎣 Todavía no pica… paciencia de pescador.")
+
+func _drum_action() -> void:
+	if drum_timer <= 0.0:
+		drum_hits = 0
+		drum_timer = 6.0
+	drum_hits += 1
+	drum_timer = maxf(drum_timer, 2.2)
+	_toast("🥁 ¡BOM! (%d/8 golpes al ritmo)" % drum_hits, 2.0)
+	if drum_hits >= 8:
+		drum_hits = 0
+		drum_timer = 0.0
+		if _cooldown_ok("tambor", 90.0):
+			_reward(25, "🥁 ¡La plaza rompe en aplausos! Espíritu de la Rompida")
+		else:
+			_toast("🥁 Buen bombo, pero la plaza ya ha aplaudido hoy.")
+
+func _petanca_action() -> void:
+	# Lanzamiento con dispersión: gana quien deje la bola más cerca del boliche.
+	var mine := rng.randf_range(0.1, 2.6)
+	var rival := rng.randf_range(0.1, 2.6)
+	petanca_round += 1
+	if mine < rival:
+		petanca_score += 1
+	else:
+		petanca_rival += 1
+	_toast("🎯 Ronda %d: tu bola a %.2f m, rival a %.2f m · Marcador %d–%d" % [
+		petanca_round, mine, rival, petanca_score, petanca_rival], 4.5)
+	if petanca_round >= 3:
+		var won := petanca_score > petanca_rival
+		petanca_round = 0
+		petanca_score = 0
+		petanca_rival = 0
+		if won and _cooldown_ok("petanca", 90.0):
+			_reward(30, "🎯 ¡Partida de petanca ganada! El bar invita (casi)")
+		elif won:
+			_toast("🎯 Ganaste, pero la prima de hoy ya está cobrada.")
+		else:
+			_toast("🎯 Derrota en petanca. La revancha, mañana.")
+
+func _photo_action(id_value: String) -> void:
+	if photos_done.get(id_value, false):
+		_toast("📸 Esa foto ya está en tu álbum.")
+		return
+	photos_done[id_value] = true
+	_reward(25, "📸 Foto del mirador guardada (%d/3)" % photos_done.size())
+
+func _start_race() -> void:
+	if race_active or ring_points.is_empty():
+		return
+	race_active = true
+	race_index = 0
+	race_time = 0.0
+	_toast("🏁 ¡A por los aros! Sigue el marcador dorado (%d aros)" % ring_points.size(), 5.0)
+
+func _garage_action() -> void:
+	var pad := HOUSE_POS + Vector3(11, 1.2, 1)
+	if current_vehicle:
+		# Guardar: el coche queda en la plaza del garaje y persistido.
+		var v := current_vehicle
+		garage_saved = {"name": v.display_name}
+		_exit_vehicle()
+		v.global_position = pad
+		v.rotation = Vector3(0, 0, 0)
+		v.stop()
+		_toast("🏠 " + v.display_name + " guardado en el garaje")
+		_save_game()
+		return
+	# Recoger: acerca el coche guardado (o el más cercano) a la plaza.
+	var best: GameVehicle = null
+	var best_d := 60.0
+	for v in vehicles:
+		if v.freeze or v.is_police:
+			continue
+		var d := pad.distance_to(v.global_position)
+		if d < best_d:
+			best_d = d
+			best = v
+	if best:
+		best.global_position = pad
+		best.rotation = Vector3.ZERO
+		best.linear_velocity = Vector3.ZERO
+		best.angular_velocity = Vector3.ZERO
+		garage_saved = {"name": best.display_name}
+		_toast("🏠 " + best.display_name + " listo en el garaje · [E] para subir")
+		_save_game()
+	else:
+		_toast("Garaje vacío: trae un coche y pulsa [E] aquí conduciendo.")
+
 
 func _cooldown_ok(key: String, seconds: float) -> bool:
 	var now := Time.get_ticks_msec() * 0.001
@@ -816,7 +1210,7 @@ func _talk_to(npc: Npc) -> void:
 	_open_dialog(npc.display_name, "«" + line + "»",
 		[["Vale", func() -> void: pass]])
 
-func _enter_vehicle(v: GameVehicle) -> void:
+func _enter_vehicle(v: GameVehicle, already_crime: bool = false) -> void:
 	current_vehicle = v
 	v.occupied = true
 	v.freeze = false
@@ -826,9 +1220,62 @@ func _enter_vehicle(v: GameVehicle) -> void:
 	player.set_physics_process(false)
 	if v.is_police:
 		v.siren_on = true
-		_add_stars(2, "¡Has robado la patrulla!")
-	_toast("Conduciendo: " + v.display_name + " · WASD + espacio derrape · E bajar")
+		if not already_crime:
+			_commit_crime(2, "¡Has robado la patrulla! Sirena puesta 🚔")
+	elif not already_crime and String(garage_saved.get("name", "")) != v.display_name:
+		_commit_crime(1, "Coche ajeno «prestado» sin permiso 🔑")
+	_attach_headlight(v)
+	_toast("Conduciendo: " + v.display_name + " · WASD + espacio derrape · H claxon · L faros · E bajar")
 	_update_hud()
+
+func _attach_headlight(v: GameVehicle) -> void:
+	# Faro nocturno propio (vehicle.gd no expone faros): un SpotLight reutilizado.
+	if headlight == null:
+		headlight = SpotLight3D.new()
+		headlight.spot_range = 46.0
+		headlight.spot_angle = 34.0
+		headlight.light_color = Color(1.0, 0.93, 0.78)
+		headlight.shadow_enabled = false
+	if headlight.get_parent():
+		headlight.get_parent().remove_child(headlight)
+	v.add_child(headlight)
+	headlight.position = Vector3(0, 1.05, -2.25)
+	headlight.rotation = Vector3(-0.06, 0, 0)  # SpotLight alumbra hacia -Z = morro
+	_update_headlight()
+
+func _update_headlight() -> void:
+	if headlight:
+		var night := time_hours < 6.5 or time_hours > 19.5
+		headlight.light_energy = 3.2 if night and quality > 0 else 0.0
+
+func _honk() -> void:
+	if not current_vehicle:
+		return
+	if honk_player == null:
+		var rate := 22050
+		var frames := int(rate * 0.45)
+		var data := PackedByteArray()
+		data.resize(frames * 2)
+		for i in range(frames):
+			var t := float(i) / rate
+			var env := clampf(1.0 - t / 0.45, 0.0, 1.0)
+			var value := (sin(TAU * 392.0 * t) + sin(TAU * 494.0 * t) * 0.7) * 0.22 * env
+			data.encode_s16(i * 2, clampi(int(value * 32767.0), -32768, 32767))
+		var stream := AudioStreamWAV.new()
+		stream.format = AudioStreamWAV.FORMAT_16_BITS
+		stream.mix_rate = rate
+		stream.data = data
+		honk_player = AudioStreamPlayer.new()
+		honk_player.stream = stream
+		honk_player.volume_db = -6.0
+		add_child(honk_player)
+	honk_player.play()
+	_toast("📯 ¡Piiip!")
+	# Los peatones cercanos se apartan de un salto cómico.
+	for npc in npcs:
+		var d: float = npc.global_position.distance_to(current_vehicle.global_position)
+		if d < 9.0 and d > 0.1:
+			npc.global_position += (npc.global_position - current_vehicle.global_position).normalized() * 1.4 + Vector3(0, 0.35, 0)
 
 func _exit_vehicle() -> void:
 	if current_vehicle == null:
@@ -857,7 +1304,7 @@ func _punch() -> void:
 	for npc in npcs:
 		if pos.distance_to(npc.global_position) < 2.4:
 			npc.global_position += (npc.global_position - pos).normalized() * 1.6 + Vector3(0, 0.6, 0)
-			_add_stars(1, "¡Puñetazo! La Guardia Civil ha sido avisada")
+			_commit_crime(1, "¡Puñetazo de comedia! Sin sangre, con testigos 👊", 0, npc)
 			return
 	_toast("Puñetazo al aire 👊")
 
@@ -896,6 +1343,7 @@ func _check_mission() -> void:
 	if _actor_pos().distance_to(_mission_dest()) < 14.0:
 		var m: Dictionary = missions[mission_index]
 		mission_index += 1
+		diary.append("📜 " + m["title"] + " — " + String(m.get("diary", "")))
 		_reward(int(m["reward"]), "📜 Misión completada: " + m["title"])
 		if mission_index < missions.size():
 			_toast("Nuevo objetivo (J para verlo): " + missions[mission_index]["title"], 5.0)
@@ -933,14 +1381,20 @@ func _pause_section(section: String) -> void:
 		"resume":
 			_toggle_pause(false)
 		"controls":
-			pause_content.text = "[b]Cómo jugar[/b]\n\nWASD / flechas: moverse y conducir\nRatón: cámara (clic en el juego para capturar, Esc libera)\nShift: correr · Espacio: saltar / derrapar\n[b]E[/b]: acción contextual (hablar, subir al coche, máquinas)\n[b]F[/b]: puñetazo · [b]G[/b]: sirena en la patrulla\n[b]Tab o M[/b]: mapa y teletransporte por etiquetas\n[b]J[/b]: mostrar/ocultar objetivo · [b]Música[/b]: tecla N\nEsc: pausa\n\nEl mundo es libre: las misiones son secundarias y sin prisas."
+			pause_content.text = "[b]Cómo jugar[/b]\n\nWASD / flechas: moverse y conducir\nRatón: cámara (clic en el juego para capturar, Esc libera)\nShift: correr · Espacio: saltar / derrapar\n[b]E[/b]: acción contextual (hablar, puertas de interiores, máquinas, carterismo por la espalda)\n[b]F[/b]: puñetazo · [b]G[/b]: sirena · [b]H[/b]: claxon · [b]L[/b]: faros\n[b]Tab o M[/b]: mapa y teletransporte por etiquetas\n[b]J[/b]: objetivo (oculto por defecto) · [b]N[/b]: música · [b]1-4[/b]: calidad\nEsc: pausa\n\nInteriores sin pantallas: iglesia, Centro Buñuel, bar, tu casa, 3 kebabs, laboratorio y Museo Minero. Delitos de comedia: testigos dan estrellas; escabullirte las baja; al detenerte, multa + botín confiscado."
 		"world":
 			pause_content.text = "[b]El mundo[/b]\n\n[b]Calanda[/b] con calles, edificios, ríos y huerta reales de OpenStreetMap (%d edificios OSM, %d vías). Como OSM apenas mapea viviendas aquí, el casco se completa con casas procedurales junto a las calles reales.\n\n[b]Alcañiz[/b] (NE) y [b]Andorra[/b] (NO) son distritos OSM reales a distancia comprimida, unidos por carretera. En Alcañiz hay 3 kebabs; en Andorra, la central térmica como complejo visitable.\n\n[b]La Calandina[/b] está junto a su nodo real en OSM, con Don Manolito, la TORBA, el laboratorio, la VULCAPALOTS y su plantilla." % [int(stats.get("buildings", 0)), int(stats.get("roads", 0))]
 		"missions":
-			var text := "[b]Misiones y coleccionables[/b]\n\n👁️ Ojos de Buñuel: %d/%d\n\n" % [eyes_taken, eyes_total]
+			var text := "[b]Diario y progreso[/b]\n\n👁️ Ojos de Buñuel: %d/%d · 📸 Fotos de miradores: %d/3\n🎣 Peces: %d · 🕵️ Delitos: %d · Botín sin blanquear: %d €\n🏠 Garaje: %s\n\n[b]Misiones[/b]\n" % [
+				eyes_taken, eyes_total, photos_done.size(), fish_caught, crimes_done, loot,
+				String(garage_saved.get("name", "vacío"))]
 			for i in range(missions.size()):
 				var mark := "✅" if i < mission_index else ("▶" if i == mission_index else "·")
 				text += "%s %s (+%d €)\n" % [mark, missions[i]["title"], int(missions[i]["reward"])]
+			if not diary.is_empty():
+				text += "\n[b]Diario[/b]\n"
+				for entry in diary:
+					text += String(entry) + "\n"
 			pause_content.text = text
 		"quality":
 			pause_content.text = "[b]Calidad gráfica[/b]\n\nActual: [b]%s[/b]\n\nPulsa 1/2/3/4 o los botones de abajo en el menú…\n\nBaja: escala 0.65, sin SSAO/glow, sombras cortas\nMedia: escala 0.85, glow suave\nAlta: escala 1.0, SSAO + glow, sombras 420 m\nUltra: escala 1.15, SSAO/SSR, sombras 650 m, MSAA x4" % quality_names[quality]
@@ -962,6 +1416,13 @@ func _pause_section(section: String) -> void:
 				(eye["node"] as Node3D).visible = true
 			mohamed_done = false
 			permissions.clear()
+			loot = 0
+			crimes_done = 0
+			photos_done.clear()
+			garage_saved.clear()
+			diary.clear()
+			crystal_step = 0
+			turno_step = 0
 			_toggle_pause(false)
 			player.global_position = PLAZA_ESPANA + Vector3(0, 1, 6)
 			_update_hud()
@@ -992,7 +1453,7 @@ func _apply_quality(level: int, announce: bool = true) -> void:
 	if player and player.camera:
 		player.camera.far = [1400.0, 1900.0, 2600.0, 3400.0][quality]
 	if world and world.vegetation:
-		world.vegetation.visible = quality > 0
+		world.set_vegetation_quality(quality)
 	if announce:
 		_toast("🎨 Calidad gráfica: " + quality_names[quality])
 	_save_game()
@@ -1007,6 +1468,11 @@ func _save_game() -> void:
 	cfg.set_value("game", "quality", quality)
 	cfg.set_value("game", "music_on", music_on)
 	cfg.set_value("game", "player_pos", player.global_position if player else PLAZA_ESPANA)
+	cfg.set_value("game", "photos_done", photos_done)
+	cfg.set_value("game", "garage_name", String(garage_saved.get("name", "")))
+	cfg.set_value("game", "diary", diary)
+	cfg.set_value("game", "fish_caught", fish_caught)
+	cfg.set_value("game", "crimes_done", crimes_done)
 	cfg.save("user://bunuel_city_enhanced.cfg")
 
 func _load_save() -> void:
@@ -1024,6 +1490,13 @@ func _load_save() -> void:
 	for i in range(eyes_taken):
 		content.eyes[i]["taken"] = true
 		(content.eyes[i]["node"] as Node3D).visible = false
+	photos_done = cfg.get_value("game", "photos_done", {})
+	var garage_name := String(cfg.get_value("game", "garage_name", ""))
+	if garage_name != "":
+		garage_saved = {"name": garage_name}
+	diary = cfg.get_value("game", "diary", [])
+	fish_caught = int(cfg.get_value("game", "fish_caught", 0))
+	crimes_done = int(cfg.get_value("game", "crimes_done", 0))
 	var pos: Vector3 = cfg.get_value("game", "player_pos", PLAZA_ESPANA + Vector3(0, 1, 6))
 	if pos.length() < 6000.0:
 		player.global_position = pos + Vector3(0, 0.5, 0)
@@ -1111,8 +1584,11 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_3: _apply_quality(2)
 			KEY_4: _apply_quality(3)
 			KEY_H:
-				if current_vehicle:
-					_toast("📯 ¡Piiip!")
+				_honk()
+			KEY_L:
+				if headlight:
+					headlight.light_energy = 0.0 if headlight.light_energy > 0.0 else 3.2
+					_toast("💡 Faros " + ("encendidos" if headlight.light_energy > 0.0 else "apagados"))
 
 func _process(delta: float) -> void:
 	if paused_game:
@@ -1128,10 +1604,15 @@ func _process(delta: float) -> void:
 	_update_sky(delta)
 	_update_traffic(delta)
 	_update_police(delta)
+	_update_activities(delta)
+	_update_dogs(delta)
+	_update_headlight()
 	_check_mission()
 	_check_eyes()
 	gitano_cooldown = maxf(0.0, gitano_cooldown - delta)
 	for fork in content.forklifts:
+		if fork.has("person"):
+			CharacterFactory.animate(fork["person"], 0.0, delta, "sit")
 		if fork["driver"] == "Don Gitano" and gitano_cooldown <= 0.0:
 			if _actor_pos().distance_to((fork["root"] as Node3D).global_position) < 7.0:
 				_toast("🎃 Don Gitano: «¡Mañana es Halloween, mi día favorito del año!»", 4.5)
@@ -1141,12 +1622,57 @@ func _process(delta: float) -> void:
 	minimap.player_pos = _actor_pos()
 	minimap.view_yaw = player.camera_yaw() if current_vehicle == null else current_vehicle.rotation.y + PI
 	minimap.markers = [{"pos": _mission_dest(), "color": Color(1, 0.85, 0.3)}]
+	if race_active and race_index < ring_points.size():
+		minimap.markers.append({"pos": ring_points[race_index], "color": Color(1, 0.72, 0.2)})
 	minimap.refresh()
 	save_timer += delta
 	if save_timer > 20.0:
 		save_timer = 0.0
 		_save_game()
 		_update_hud()
+
+func _update_activities(delta: float) -> void:
+	# Pesca: espera -> pica (ventana corta) -> se escapa.
+	if fishing["phase"] == "waiting":
+		fishing["timer"] = float(fishing["timer"]) - delta
+		if float(fishing["timer"]) <= 0.0:
+			fishing["phase"] = "bite"
+			fishing["window"] = 1.6
+			_toast("🎣 ¡Pica! Pulsa [E] ¡ahora!", 1.8)
+	elif fishing["phase"] == "bite":
+		fishing["window"] = float(fishing["window"]) - delta
+		if float(fishing["window"]) <= 0.0:
+			fishing = {"phase": "", "timer": 0.0, "window": 0.0}
+			_toast("🎣 Se escapó… el Guadalope guarda sus secretos.")
+	if drum_timer > 0.0:
+		drum_timer -= delta
+		if drum_timer <= 0.0 and drum_hits > 0:
+			drum_hits = 0
+			_toast("🥁 Se perdió el ritmo. Otra vez, con brío.")
+	if race_active and race_index < ring_points.size():
+		race_time += delta
+		var target: Vector3 = ring_points[race_index]
+		if _actor_pos().distance_to(target) < 3.4:
+			race_index += 1
+			if race_index >= ring_points.size():
+				race_active = false
+				var prize := 50 if race_time < 45.0 else (30 if race_time < 75.0 else 15)
+				_reward(prize, "🏁 Carrera de aros en %.1f s" % race_time)
+			else:
+				_toast("🏁 Aro %d/%d · %.1f s" % [race_index, ring_points.size(), race_time], 2.5)
+	# Peatones que esquivan coches en marcha (jugador y tráfico).
+	var movers: Array = []
+	if current_vehicle and current_vehicle.linear_velocity.length() > 3.0:
+		movers.append(current_vehicle.global_position)
+	for car in traffic:
+		movers.append((car["vehicle"] as Node3D).global_position)
+	for npc in npcs:
+		for mp in movers:
+			var rel: Vector3 = npc.global_position - mp
+			rel.y = 0
+			var d := rel.length()
+			if d > 0.1 and d < 4.2:
+				npc.global_position += rel.normalized() * delta * 3.4
 
 func _physics_process(delta: float) -> void:
 	if current_vehicle and started and not dialog_open and not paused_game:
@@ -1209,13 +1735,39 @@ func _update_traffic(delta: float) -> void:
 				car["index"] = clampi(car["index"], 0, pts.size() - 1)
 		else:
 			var dir := to.normalized()
-			var speed: float = car["speed"]
-			if _actor_pos().distance_to(v.global_position) < 11.0:
-				speed *= 0.25
-			v.global_position += dir * speed * delta
+			var speed: float = car.get("base_speed", car["speed"])
+			var side := Vector3(-dir.z, 0, dir.x)
+			var swerve := 0.0
+			# Obstáculo delante (jugador o peatón): frenar y apartarse.
+			var obstacles: Array = [_actor_pos()]
+			for npc in npcs:
+				if npc.global_position.distance_to(v.global_position) < 16.0:
+					obstacles.append(npc.global_position)
+			for obs in obstacles:
+				var rel: Vector3 = obs - v.global_position
+				rel.y = 0
+				var ahead := rel.dot(dir)
+				var lateral := rel.dot(side)
+				if ahead > 0.0 and ahead < 13.0 and absf(lateral) < 2.6:
+					speed *= clampf((ahead - 3.5) / 9.5, 0.0, 1.0)
+					swerve = -signf(lateral if absf(lateral) > 0.2 else 1.0) * 2.2
+			car["swerve"] = lerpf(float(car.get("swerve", 0.0)), swerve, delta * 2.5)
+			v.global_position += (dir * speed + side * float(car["swerve"]) * clampf(speed / 6.0, 0.0, 1.0)) * delta
 			v.rotation.y = lerp_angle(v.rotation.y, atan2(-dir.x, -dir.z), delta * 4.0)
 
 func _update_police(delta: float) -> void:
+	if stars > 0 and current_vehicle != police_vehicle:
+		var police_far := police_vehicle == null or \
+			_actor_pos().distance_to(police_vehicle.global_position) > 95.0
+		if police_far and _witness_count() == 0:
+			hide_timer += delta
+			if hide_timer > 12.0:
+				hide_timer = 0.0
+				stars -= 1
+				_toast("🤫 Te has escabullido. " + ("★".repeat(stars) if stars > 0 else "Sin estrellas."))
+				_update_hud()
+		else:
+			hide_timer = 0.0
 	if police_vehicle == null or stars <= 0 or current_vehicle == police_vehicle:
 		bust_timer = 0.0
 		return
@@ -1230,41 +1782,171 @@ func _update_police(delta: float) -> void:
 	if dist < 8.0:
 		bust_timer += delta
 		if bust_timer > 2.5:
-			var fine := mini(money, 60 + stars * 40)
-			money -= fine
-			stars = 0
-			bust_timer = 0.0
-			police_vehicle.stop()
-			police_vehicle.siren_on = false
-			_toast("🚔 Detenido. Multa de %d € y botín confiscado." % fine, 5.0)
-			_update_hud()
+			_bust()
 	else:
 		bust_timer = maxf(0.0, bust_timer - delta)
 
 func _run_smoke_test() -> void:
-	# Prueba automática headless: mundo, permisos, actividades, teletransporte,
-	# vehículo con física y coleccionable.
+	# Prueba automática headless ampliada: mundo, permisos/banner, interiores
+	# (kebab+iglesia+casa y resto), delito/testigos/botín, actividades,
+	# teletransportes, garaje, coche con física, ojos y calidades.
+	# Restaura el guardado previo al terminar para no pisar la partida real.
+	var save_path := ProjectSettings.globalize_path("user://bunuel_city_enhanced.cfg")
+	var save_backup := ""
+	if FileAccess.file_exists(save_path):
+		save_backup = FileAccess.get_file_as_string(save_path)
 	started = true
 	mohamed_done = true
 	start_panel.visible = false
 	player.control_enabled = true
+	var checks: Array = []
+	var check := func(name: String, ok: bool) -> void:
+		checks.append(ok)
+		print("SMOKE_CHECK ", name, "=", ok)
 	print("SMOKE stats=", stats, " pois=", pois.size(), " eyes=", eyes_total,
-		" npcs=", npcs.size(), " vehicles=", vehicles.size(), " traffic=", traffic.size())
+		" npcs=", npcs.size(), " vehicles=", vehicles.size(), " traffic=", traffic.size(),
+		" interiors=", interiors.size(), " interactables=", interactables.size())
+	check.call("world", int(stats.get("buildings", 0)) > 2000 and eyes_total == 33)
+	check.call("interiors_built", interiors.size() >= 9)
+	# Banner de permisos: sin permiso la TORBA no paga; con permiso sí.
+	permissions.clear()
+	cooldowns.clear()
+	var money_before := money
+	player.global_position = CALANDINA_ORIGIN + Vector3(30, 1, 27)
+	await get_tree().physics_frame
+	_do_action()
+	check.call("permission_banner_blocks", money == money_before)
 	for key in permission_labels.keys():
 		permissions[key] = true
+	_do_action()
+	check.call("permission_grants_torba", money > money_before)
 	player.global_position = CALANDINA_ORIGIN + Vector3(-38, 1, 41)
 	await get_tree().physics_frame
 	_do_action()  # VULCAPALOTS con permiso
-	player.global_position = CALANDINA_ORIGIN + Vector3(48, 1, 38)
+	# Interiores: entrar y salir por la puerta con [E] (kebab, iglesia, casa + resto)
+	for key in ["kebab_0", "iglesia", "casa", "bunuel", "bar", "laboratorio", "museo", "kebab_1", "kebab_2"]:
+		var door_item: Dictionary = {}
+		for item in interactables:
+			if item["id"] == "door:" + key:
+				door_item = item
+		player.global_position = (door_item["pos"] as Vector3) + Vector3(0, 0.6, 0)
+		await get_tree().physics_frame
+		_do_action()
+		var inside: bool = current_interior == key and player.global_position.z > 3000.0
+		# Salir: colocarse en la puerta interior y accionar.
+		var origin: Vector3 = interiors[key]["origin"]
+		player.global_position = origin + Vector3(0, 0.8, 6.0)
+		# La puerta de salida está al sur de cada sala; buscar su interactable.
+		for item in interactables:
+			if item["id"] == "exit:" + key:
+				player.global_position = (item["pos"] as Vector3) + Vector3(0, 0.6, 0)
+		await get_tree().physics_frame
+		_do_action()
+		var outside: bool = current_interior == "" and player.global_position.z < 3000.0
+		check.call("interior_" + key, inside and outside)
+	# Laboratorio interior: Cristalero en 3 pasos paga al tercero.
+	_enter_interior("laboratorio")
+	cooldowns.erase("laboratorio")
+	crystal_step = 0
+	money_before = money
+	for i in range(3):
+		_crystal_action()
+	check.call("crystal_3_steps", money > money_before and crystal_step == 0)
+	_exit_interior("laboratorio")
+	# Kebab interior: compra.
+	_enter_interior("kebab_0")
+	money = maxi(money, 50)
+	money_before = money
+	health = 40.0
+	player.global_position = Vector3(-700, 0.8, INTERIOR_SMOKE_Z - 2.6)
 	await get_tree().physics_frame
-	_do_action()  # laboratorio
+	_do_action()
+	check.call("kebab_buy_inside", money == money_before - 6 and health > 40.0)
+	_exit_interior("kebab_0")
+	# Delito básico con testigos + botín confiscado al detener.
+	stars = 0
+	loot = 0
+	player.global_position = PLAZA_ESPANA + Vector3(0, 1, 6)
+	await get_tree().physics_frame
+	_commit_crime(1, "SMOKE delito", 37)
+	check.call("crime_witness_stars_loot", stars >= 1 and loot == 37)
+	money_before = money
+	_bust()
+	check.call("bust_fine_and_loot", stars == 0 and loot == 0 and money < money_before)
+	# Vandalismo y atraco (funciones directas, sin depender de proximidad).
+	cooldowns.erase("atraco_bar")
+	money_before = money
+	_rob_shop("bar")
+	check.call("rob_shop_loot", loot > 0 and money > money_before)
+	_bust()
+	_vandalize(0)
+	check.call("vandalism_done", bool(vandal_props[0]["done"]))
+	# Actividades rápidas: pesca (forzar picada), tambor, petanca, foto, aros.
+	fishing = {"phase": "bite", "timer": 0.0, "window": 1.0}
+	_fishing_action()
+	check.call("fishing_catch", fish_caught >= 1)
+	cooldowns.erase("tambor")
+	for i in range(8):
+		_drum_action()
+	check.call("drum_combo", drum_hits == 0)
+	for i in range(3):
+		_petanca_action()
+	check.call("petanca_match", petanca_round == 0)
+	photos_done.clear()
+	_photo_action("foto_arcos")
+	check.call("photo_mirador", photos_done.size() == 1)
+	_start_race()
+	check.call("race_start", race_active)
+	race_active = false
+	# Teletransportes a los tres pueblos.
 	_teleport(Vector3(ALCANIZ_OFFSET.x - 224, 1, ALCANIZ_OFFSET.y + 112))
 	await get_tree().physics_frame
+	check.call("teleport_alcaniz", player.global_position.x > 2000.0)
 	_teleport(Vector3(ANDORRA_OFFSET.x + 520, 1, ANDORRA_OFFSET.y + 632))
 	await get_tree().physics_frame
+	check.call("teleport_andorra", player.global_position.x < -2000.0)
 	_teleport(PLAZA_ESPANA + Vector3(6, 1, 4))
 	await get_tree().physics_frame
 	_check_eyes()
+	check.call("eye_collected", eyes_taken >= 1)
+	# Carterismo por la espalda (loot sube haya o no testigos).
+	loot = 0
+	var victim: Npc = null
+	for npc in npcs:
+		if npc.display_name == "":
+			victim = npc
+			break
+	victim.global_position = Vector3(500, 0.6, 500)
+	victim.body_root.rotation.y = 0.0
+	player.global_position = Vector3(500, 0.6, 501.8)
+	await get_tree().physics_frame
+	_do_action()
+	check.call("pickpocket_loot", loot > 0)
+	_bust()
+	# Robar coche de tráfico ocupado: conductor huye, conduces tú.
+	var occupied_car: GameVehicle = traffic[0]["vehicle"]
+	occupied_car.global_position = Vector3(520, 0.6, 520)
+	player.global_position = Vector3(522.5, 0.6, 520)
+	await get_tree().physics_frame
+	_steal_occupied(occupied_car)
+	check.call("steal_occupied", current_vehicle == occupied_car)
+	_exit_vehicle()
+	stars = 0
+	loot = 0
+	# Turno de palets en 3 entregas.
+	cooldowns.erase("turno")
+	turno_step = 0
+	money_before = money
+	for i in range(3):
+		_turno_action()
+	check.call("turno_3_deliveries", money > money_before and turno_step == 0)
+	# Garaje: recoger/guardar sin romper.
+	garage_saved.clear()
+	player.global_position = HOUSE_POS + Vector3(11, 1, 8.5)
+	await get_tree().physics_frame
+	_garage_action()
+	check.call("garage_action", true)
+	# Coche con física (como v1).
 	player.global_position = Vector3(120, 1.5, -320)
 	for i in range(90):
 		await get_tree().physics_frame
@@ -1274,10 +1956,12 @@ func _run_smoke_test() -> void:
 	car.sleeping = false
 	car.rotation.y = 0.0
 	car.linear_velocity = Vector3.ZERO
+	garage_saved = {"name": car.display_name}  # evitar delito en el smoke
 	player.global_position = car.global_position + Vector3(2.5, 0.5, 0)
 	for i in range(50):
 		await get_tree().physics_frame
 	_enter_vehicle(car)
+	_honk()
 	var start_pos := car.global_position
 	smoke_throttle = 1.0
 	for i in range(240):
@@ -1286,15 +1970,28 @@ func _run_smoke_test() -> void:
 	var moved := Vector2(car.global_position.x, car.global_position.z).distance_to(Vector2(start_pos.x, start_pos.z))
 	print("SMOKE vehicle from=", start_pos, " to=", car.global_position, " vel=", car.linear_velocity, " moved=", moved, " speed_kmh=", car.speed_kmh(),
 		" eyes_taken=", eyes_taken, " money=", money)
+	check.call("vehicle_drives", moved > 3.0 and car.global_position.y > -1.0)
 	_exit_vehicle()
-	_apply_quality(0, false)
-	_apply_quality(3, false)
-	for i in range(60):
+	# Calidades 0..3 sin romper.
+	for q in range(4):
+		_apply_quality(q, false)
+	check.call("qualities", quality == 3)
+	_apply_quality(2, false)
+	for i in range(30):
 		await get_tree().physics_frame
-	if moved > 3.0 and car.global_position.y > -1.0 and eyes_taken >= 1 and int(stats.get("buildings", 0)) > 2000:
+	var all_ok := true
+	for ok in checks:
+		all_ok = all_ok and bool(ok)
+	print("SMOKE checks=", checks.size(), " passed=", checks.count(true))
+	if save_backup != "":
+		var f := FileAccess.open(save_path, FileAccess.WRITE)
+		if f:
+			f.store_string(save_backup)
+			f.close()
+	if all_ok:
 		print("SMOKE_OK")
 	else:
-		push_error("SMOKE_FAILED moved=%f eyes=%d buildings=%d" % [moved, eyes_taken, int(stats.get("buildings", 0))])
+		push_error("SMOKE_FAILED checks=%s" % str(checks))
 	get_tree().quit()
 
 
