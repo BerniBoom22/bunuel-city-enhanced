@@ -1,0 +1,34 @@
+; Engine configuration file.
+; Buñuel City: Enhanced Edition — Godot 4.8
+; It's best edited using the editor UI and not directly.
+
+config_version=5
+
+[application]
+
+config/name="Buñuel City: Enhanced Edition"
+config/description="Sandbox de mundo abierto en Calanda (Teruel) con cartografía real de OpenStreetMap. © OpenStreetMap contributors, ODbL."
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.8", "Forward Plus")
+config/icon="res://assets/logo.svg"
+
+[display]
+
+window/size/viewport_width=1600
+window/size/viewport_height=900
+window/stretch/mode="canvas_items"
+window/handheld/orientation="landscape"
+
+[physics]
+
+3d/physics_engine="GodotPhysics3D"
+common/physics_ticks_per_second=60
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+renderer/rendering_method.mobile="mobile"
+textures/vram_compression/import_etc2_astc=true
+environment/defaults/default_clear_color=Color(0.45, 0.65, 0.85, 1)
+anti_aliasing/quality/msaa_3d=2
+scaling_3d/mode="bilinear"
