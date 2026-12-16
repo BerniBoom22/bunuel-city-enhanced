@@ -10,11 +10,11 @@ las tres.
 
 ![Logo](assets/logo.svg)
 
-## Estado honesto: v2 (paquete de mejora)
+## Estado honesto: v3 (paquete completo + jugabilidad móvil)
 
-La v1 fue la base jugable; la **v2** es el paquete completo de mejora pedido
-después de publicar en web: edificios y aspecto, personajes y animaciones, y
-gameplay. Sigue sin ser un AAA. Lo que ya es real y lo que todavía es
+La v1 fue la base jugable; la **v2** fue el paquete de edificios, personajes
+y gameplay; la **v3** añade jugabilidad móvil completa, agua/barca, fiestas,
+clima/estaciones, economía/negocios y vehículos nuevos. Sigue sin ser un AAA. Lo que ya es real y lo que todavía es
 estilizado:
 
 **Real**
@@ -54,7 +54,39 @@ estilizado:
   laboratorio y Museo Minero), delitos con testigos y botín (carterismo,
   atraco, vandalismo, robo de coche ocupado), trabajos y actividades (turno
   de palets, pesca, bombo, petanca, fotos, carrera de aros) y diario de
-  progreso. Nadar/barca sigue fuera: el agua es una cinta visual sin volumen.
+  progreso.
+- **Novedades v3**:
+  - **Jugabilidad móvil de verdad**: joystick virtual flotante donde pongas el
+    pulgar (a fondo = correr), arrastre con el otro dedo para la cámara con
+    inercia, pellizco para zoom, multitáctil real (joystick + cámara + acción
+    a la vez), botón de Acción grande contextual, saltar/puñetazo/correr,
+    mapa/pausa/diario/cámara, pedales y dirección en vehículo, remar/virar en
+    barca, subir/bajar nadando, zonas seguras para notch, botones grandes
+    escalados por DPI, vibración háptica, modo zurdo, sensibilidad/tamaño/
+    inclinación para girar ajustables en Pausa → Controles móviles y
+    persistidos, medidor FPS opcional, calidad Media automática en móvil y
+    bajada automática si el FPS cae. En PC sin táctil el HUD se oculta (se
+    puede forzar en ajustes para probar el layout).
+  - **Embalse vivo** al sureste de Calanda (centro 650,1150): nadar a crol y
+    bucear con aire, barca de remos «La Guadalope» con inercia y estela,
+    presa transitable, embarcadero, cañaveral, patos y peces; vados de río.
+  - **Fiestas**: Rompida de la Hora en la Plaza de España (tamborileros,
+    cuenta atrás, toque sincronizado; celebrarla cuando quieras desde el
+    cartel de fiestas o Pausa → Fiestas), Pilar con encierro de toro de
+    cartón sin daño y verbena, hogueras de San Antón con patatas asadas y
+    luces/árbol de Navidad en diciembre. Calendario en pausa.
+  - **Clima y estaciones**: cierzo con polvo, lluvia con charcos, niebla de
+    embalse al amanecer, nieve, tormenta con relámpagos; melocotoneros en
+    flor en primavera y ocres en otoño según la fecha real. Modo automático
+    o manual en Pausa → Clima.
+  - **Economía**: garaje ampliado (600 €), segunda casa en Alcañiz (1.500 €)
+    y Andorra (1.200 €), negocio de kebabs en Alcañiz con ingresos diarios
+    (90/160/260 € según nivel), mercado de melocotones con precio variable
+    (comprar barato, vender caro), taller para pintar (80 €) y mejorar el
+    motor (300 €) del coche guardado.
+  - **Vehículos nuevos**: quad de la huerta, tractor de La Calandina, camión
+    de bomberos con manguera de agua jugable y autoescuela con examen por
+    aros y conos.
 - Sin verificación visual en la máquina de construcción (headless, sin GPU):
   el aspecto final hay que juzgarlo en un PC/móvil real.
 
@@ -99,7 +131,9 @@ estilizado:
 | 1 / 2 / 3 / 4 | Calidad Baja / Media / Alta / Ultra |
 | Esc | Pausa |
 
-En pantallas táctiles aparecen botones básicos de movimiento y acción.
+En móvil: joystick flotante + cámara por arrastre + pellizco para zoom,
+botón de Acción contextual grande y controles por modo (a pie, vehículo,
+barca, nado). Ajustes en Pausa → Controles móviles.
 
 ## Calidad gráfica
 
@@ -118,8 +152,10 @@ Requiere **Godot 4.8** (o 4.x reciente):
    genera en tiempo de ejecución desde `data/*.json` (unos segundos).
 3. Prueba automática headless:
    `godot --headless --path . -- --smoke-test`
-   (genera el mundo, usa permisos/actividades, teletransporta a los tres
-   pueblos, recoge un ojo y conduce un coche con física; imprime `SMOKE_OK`).
+   (44 checks: mundo, permisos, interiores, delitos, actividades, táctil
+   simulado, nado/barca, fiestas, clima, economía, quad y coche con física;
+   imprime `SMOKE_OK`). Captura con HUD táctil:
+   `godot --path . -- --screenshot=build/screenshot-v3-touch.png --touch-hud`
 
 ## Cómo exportar
 
@@ -155,6 +191,9 @@ scripts/npc.gd          Peatones y personajes con nombre
 scripts/character_factory.gd Personajes low-poly articulados
 scripts/materials.gd    PBR procedural (texturas/normales por código) + shader de agua
 scripts/minimap.gd      Minimapa/mapa con calles reales
+scripts/touch_controls.gd HUD táctil: joystick flotante, cámara, pedales, ajustes
+scripts/v3_world.gd     Embalse/barca/nado, fiestas, clima y estaciones
+scripts/v3_economy.gd   Economía/negocios, mercado, taller, autoescuela, manguera
 data/*.json             Extractos OSM procesados (ODbL)
 tools/osm_to_world.py   Descarga/procesado reproducible de OSM
 assets/logo.svg         Logo original de Buñuel City
@@ -162,20 +201,14 @@ assets/logo.svg         Logo original de Buñuel City
 
 ## Roadmap hacia la «definitiva»
 
-1. **Agua jugable**: nadar y barca en embalse/río con volumen de agua real.
 2. **Cartografía**: huellas de vivienda reales completas (Catastro INSPIRE
    como complemento a OSM), alturas por planta, tejados a dos aguas desde la
    huella, relieve del terreno (MDT) con el Monte Calvario y el embalse.
 2. **Gráficos**: texturas fotográficas/PBR por tipo de fachada, decals de
    desgaste, reflejos planares en agua, nubes volumétricas, oclusión por
    distancia (LOD por chunks con streaming).
-3. **Vida**: rutinas vecinales por hora, tráfico con semáforos y cruces,
-   peatones que esquivan, fiestas (Rompida en directo, Pilar, San Antón),
-   clima (cierzo, lluvia, niebla).
-4. **Gameplay**: interiores completos, economía (garaje, negocio de kebabs,
-   mercado de melocotones), más vehículos (quad, camión frigorífico
-   conducible, autobús Calanda–Alcañiz), actividades (pesca, petanca, fotos).
-5. **Distritos**: carretera real completa a Alcañiz/Andorra con streaming,
-   embalse navegable con barca.
-6. **Plataformas**: build Web en GitHub Pages, Android con controles táctiles
-   completos y mando.
+3. **Vida**: rutinas vecinales por hora, tráfico con semáforos y cruces.
+4. **Gameplay**: interiores completos, camión frigorífico conducible,
+   autobús Calanda–Alcañiz, segundo coche en el garaje ampliado.
+5. **Distritos**: carretera real completa a Alcañiz/Andorra con streaming.
+6. **Plataformas**: mando/gamepad completo, build Android nativa.

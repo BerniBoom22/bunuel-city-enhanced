@@ -32,3 +32,8 @@ textures/vram_compression/import_etc2_astc=true
 environment/defaults/default_clear_color=Color(0.45, 0.65, 0.85, 1)
 anti_aliasing/quality/msaa_3d=2
 scaling_3d/mode="bilinear"
+
+[input_devices]
+
+pointing/emulate_mouse_from_touch=false
+pointing/emulate_touch_from_mouse=false

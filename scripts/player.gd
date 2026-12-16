@@ -3,6 +3,9 @@ extends CharacterBody3D
 ## Personaje en tercera persona con CharacterBody3D y cámara orbital con colisión.
 ## Animación procedural según velocidad/salto (CharacterFactory.animate).
 ## API extra: play_gesture("wave"|"point"|"hero"|"punch", duración).
+## Táctil (TouchControls): external_move (joystick, arriba=(0,-1)),
+## touch_sprint, camera_drag(relative), camera_zoom_by(factor), jump().
+## Nado: swim_mode + swim_vertical (+1 subir, -1 bajar; también Espacio/Shift).
 
 var speed_walk := 5.2
 var speed_run := 9.0
@@ -11,7 +14,11 @@ var gravity := 18.0
 var yaw := 0.0
 var pitch := -0.32
 var control_enabled := true
-var touch_move := Vector2.ZERO
+var touch_move := Vector2.ZERO  # compatibilidad (botones táctiles antiguos)
+var external_move := Vector2.ZERO  # joystick táctil; se suma a touch_move
+var touch_sprint := false
+var swim_mode := false
+var swim_vertical := 0.0  # +1 subir, -1 bajar
 var body_root: Node3D
 var camera: Camera3D
 var spring: SpringArm3D
@@ -22,6 +29,8 @@ var leg_l: Node3D
 var leg_r: Node3D
 var _was_on_floor := true
 var _land_timer := 0.0
+var _jump_buffer := 0.0
+var _swim_anim_state := ""  # "" sin comprobar, luego "swim" o "fall"
 
 func _ready() -> void:
 	add_to_group("player")
@@ -58,6 +67,28 @@ func _ready() -> void:
 func play_gesture(gesture: String, duration: float = 1.4) -> void:
 	if body_root:
 		CharacterFactory.set_gesture(body_root, gesture, duration)
+
+## Cámara orbital por arrastre táctil. `relative` en píxeles de pantalla;
+## TouchControls ya aplica su sensibilidad, por eso el defecto es 1.0.
+## Sin guard de control_enabled a propósito: en coche el jugador va
+## desactivado y aun así main puede querer orbitar la cámara; quien
+## llama decide (con el HUD en modo "hidden" no llegan arrastres).
+func camera_drag(relative: Vector2, sensitivity: float = 1.0) -> void:
+	yaw -= relative.x * 0.0026 * sensitivity
+	pitch = clampf(pitch - relative.y * 0.0026 * sensitivity, -1.15, 0.65)
+	_update_camera_rotation()
+
+## Pinch-zoom: factor > 1 acerca (dedos separándose), < 1 aleja.
+func camera_zoom_by(factor: float) -> void:
+	if spring and factor > 0.001:
+		# Limitar el factor por evento: un pinch brusco no pega un salto.
+		spring.spring_length = clampf(
+			spring.spring_length / clampf(factor, 0.2, 5.0), 3.0, 14.0)
+
+## Salto pedido por botón táctil: se guarda un instante por si el toque
+## llega justo antes de tocar suelo (buffer), como en los plataformas.
+func jump() -> void:
+	_jump_buffer = 0.18
 
 func _unhandled_input(event: InputEvent) -> void:
 	if not control_enabled:
@@ -105,9 +136,17 @@ func _physics_process(delta: float) -> void:
 		input_dir.x -= 1.0
 	if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
 		input_dir.x += 1.0
-	input_dir += touch_move
+	input_dir += touch_move + external_move
 	input_dir = input_dir.limit_length(1.0)
-	var running := Input.is_physical_key_pressed(KEY_SHIFT)
+	if swim_mode:
+		_swim_physics(delta, input_dir)
+		return
+	# Al salir del agua, enderezar el cuerpo poco a poco.
+	if body_root and absf(body_root.rotation.x) > 0.001:
+		body_root.rotation.x = lerpf(body_root.rotation.x, 0.0,
+			clampf(delta * 8.0, 0.0, 1.0))
+	var running := Input.is_physical_key_pressed(KEY_SHIFT) or touch_sprint \
+		or external_move.length() > 0.92 or touch_move.length() > 0.92
 	var speed := speed_run if running else speed_walk
 	var basis_yaw := Basis(Vector3.UP, yaw)
 	var wish := (basis_yaw * Vector3(input_dir.x, 0, input_dir.y))
@@ -117,9 +156,11 @@ func _physics_process(delta: float) -> void:
 		CharacterFactory.turn_towards(body_root, wish, delta, 13.0 if running else 11.0)
 	velocity.x = wish.x * speed * input_dir.length()
 	velocity.z = wish.z * speed * input_dir.length()
+	_jump_buffer = maxf(0.0, _jump_buffer - delta)
 	if is_on_floor():
-		if Input.is_physical_key_pressed(KEY_SPACE):
+		if Input.is_physical_key_pressed(KEY_SPACE) or _jump_buffer > 0.0:
 			velocity.y = jump_velocity
+			_jump_buffer = 0.0
 		else:
 			velocity.y = -0.5
 	else:
@@ -147,3 +188,58 @@ func _physics_process(delta: float) -> void:
 	if global_position.y < -8.0:
 		global_position.y = 2.0
 		velocity = Vector3.ZERO
+
+## Nado: sin gravedad normal, flotación suave y movimiento 3D hacia donde
+## mira la cámara (incluido el pitch: mirar abajo y avanzar = bucear).
+## main decide cuándo entra/sale de swim_mode según el nivel del agua.
+func _swim_physics(delta: float, input_dir: Vector2) -> void:
+	var fast := touch_sprint or external_move.length() > 0.92
+	var speed := speed_run * 0.78 if fast else speed_walk * 0.82
+	var cam_basis := Basis(Vector3.UP, yaw) * Basis(Vector3.RIGHT, pitch)
+	var wish := cam_basis * Vector3(input_dir.x, 0, input_dir.y)
+	# Pitch amortiguado: la cámara por defecto mira algo hacia abajo y
+	# nadar en superficie no debe convertirse en buceo constante.
+	wish.y *= 0.6
+	if wish.length() > 0.01:
+		wish = wish.normalized() * input_dir.length()
+	var vertical := clampf(swim_vertical, -1.0, 1.0)
+	if Input.is_physical_key_pressed(KEY_SPACE):
+		vertical += 1.0
+	if Input.is_physical_key_pressed(KEY_SHIFT):
+		vertical -= 1.0  # en el agua Shift baja; esprint es touch_sprint
+	vertical = clampf(vertical, -1.0, 1.0)
+	var target := wish * speed
+	target.y += vertical * 2.7
+	if absf(vertical) < 0.05 and absf(input_dir.y) < 0.05:
+		target.y += 0.32  # flotación: tiende a subir despacio a superficie
+	# Agua = inercia: la velocidad persigue al objetivo sin tirones.
+	velocity = velocity.lerp(target, clampf(delta * 3.2, 0.0, 1.0))
+	var flat_wish := Vector3(wish.x, 0, wish.z)
+	if flat_wish.length() > 0.05:
+		CharacterFactory.turn_towards(body_root, flat_wish.normalized(), delta, 7.0)
+	if body_root:
+		# Cuerpo tendido al nadar, cabeceando según suba o baje.
+		var lean := clampf(0.55 - velocity.y * 0.16, 0.05, 1.0) \
+			if Vector2(velocity.x, velocity.z).length() > 0.6 else 0.12
+		body_root.rotation.x = lerpf(body_root.rotation.x, lean,
+			clampf(delta * 4.0, 0.0, 1.0))
+	move_and_slide()
+	_was_on_floor = is_on_floor()
+	CharacterFactory.animate(body_root, velocity.length(), delta, _get_swim_anim_state())
+	if body_root:
+		walk_phase = body_root.get_meta("anim_phase", 0.0)
+	if global_position.y < -8.0:
+		global_position.y = 2.0
+		velocity = Vector3.ZERO
+
+## "swim" si CharacterFactory lo soporta; si no, "fall" (brazos abiertos).
+## Se detecta una vez mirando el código de la factory, así si otro bloque
+## añade el estado swim se usa solo, sin tocar este archivo.
+func _get_swim_anim_state() -> String:
+	if _swim_anim_state != "":
+		return _swim_anim_state
+	_swim_anim_state = "fall"
+	var scr = CharacterFactory
+	if scr is GDScript and scr.source_code.contains("\"swim\""):
+		_swim_anim_state = "swim"
+	return _swim_anim_state

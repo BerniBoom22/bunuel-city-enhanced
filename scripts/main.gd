@@ -138,6 +138,23 @@ var big_map: Minimap
 var start_panel: PanelContainer
 var death_overlay: ColorRect
 var toast_timer := 0.0
+# --- v3: móvil, agua/barca, fiestas/clima, economía/vehículos
+var v3_world: V3World
+var v3_economy: V3Economy
+var touch: TouchControls
+var boat_mode := false
+var swim_air := 12.0
+var day_index := 0
+var weather_mode := "auto"
+var fps_label: Label
+var fps_visible := false
+var _fps_accum := 0.0
+var _fps_frames := 0
+var _low_fps_time := 0.0
+var _camera_free_timer := 0.0
+var _prev_time_hours := 10.2
+var _fiesta_armed := false
+var _movil_armed := false
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -171,24 +188,41 @@ func _ready() -> void:
 	interiors = content_result.get("interiors", {})
 	vandal_props = content_result.get("vandal_props", [])
 	ring_points = content_result.get("ring_points", [])
+	v3_world = V3World.new()
+	v3_world.name = "V3World"
+	add_child(v3_world)
+	v3_world.process_mode = Node.PROCESS_MODE_PAUSABLE
+	v3_world.build(self)
+	interactables += v3_world.interactables
+	v3_economy = V3Economy.new()
+	v3_economy.name = "V3Economy"
+	add_child(v3_economy)
+	v3_economy.process_mode = Node.PROCESS_MODE_PAUSABLE
+	v3_economy.build(self)
+	interactables += v3_economy.interactables
 	_place_eyes()
 	_spawn_player()
 	_spawn_named_npcs(content_result["forklifts"])
 	_spawn_pedestrians()
 	_spawn_dogs()
 	_spawn_vehicles()
+	vehicles += v3_economy.new_vehicles
 	_spawn_traffic()
 	_build_ui()
+	if DisplayServer.is_touchscreen_available():
+		quality = 1  # Media por defecto en móvil; el guardado manda si existe
 	_load_save()
+	if v3_economy:
+		v3_economy.apply_car_upgrades(self)
 	_apply_quality(quality, false)
 	_update_hud()
-	print("Buñuel City Enhanced v1 listo. Stats OSM: ", stats, " POIs=", pois.size())
+	print("Buñuel City Enhanced v3 listo. Stats OSM: ", stats, " POIs=", pois.size())
 	var shot_path := ""
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--screenshot="):
 			shot_path = arg.trim_prefix("--screenshot=")
 	if shot_path != "":
-		_take_screenshot(shot_path)
+		_take_screenshot(shot_path, OS.get_cmdline_user_args().has("--touch-hud"))
 	elif OS.get_cmdline_user_args().has("--smoke-test"):
 		_run_smoke_test()
 	elif mohamed_done:
@@ -584,6 +618,8 @@ func _build_pause() -> void:
 	menu.add_child(title)
 	for entry in [["▶ Continuar", "resume"], ["🎮 Cómo jugar", "controls"], ["🌍 Mundo", "world"],
 			["📜 Misiones y ojos", "missions"], ["🎨 Calidad gráfica", "quality"],
+			["🥁 Fiestas del pueblo", "fiestas"], ["🌦️ Clima y estaciones", "clima"],
+			["💶 Economía y negocios", "economia"], ["📱 Controles móviles", "movil"],
 			["🔊 Sonido", "sound"], ["© Créditos OSM", "credits"], ["↺ Reiniciar historia", "restart"]]:
 		var b := _make_button(entry[0], menu)
 		var section: String = entry[1]
@@ -625,6 +661,10 @@ func _build_map() -> void:
 		["⛏️ Andorra", Vector3(ANDORRA_OFFSET.x - 330, 1, ANDORRA_OFFSET.y + 180)],
 		["🏭 Central térmica", Vector3(ANDORRA_OFFSET.x + 520, 1, ANDORRA_OFFSET.y + 632)],
 		["🌉 Acueducto de Los Arcos", Vector3(1283, 1, 760)],
+		["🚣 Embalse · embarcadero", Vector3(528, 1, 1062)],
+		["🥁 Plaza · fiestas", PLAZA_ESPANA + Vector3(0, 1, 10)],
+		["🌯 Tu kebab (Alcañiz)", Vector3(2828, 1, -2085)],
+		["🧯 Parque de bomberos", Vector3(104, 1, 152)],
 	]
 	for dest in destinations:
 		var b := _make_button(dest[0], side)
@@ -668,32 +708,80 @@ func _build_start() -> void:
 	vbox.add_child(hint)
 
 func _build_touch() -> void:
-	if not DisplayServer.is_touchscreen_available():
-		return
-	var specs := [["◀", Vector2(24, -190), Vector2(-1, 0)], ["▶", Vector2(150, -190), Vector2(1, 0)],
-		["▲", Vector2(87, -272), Vector2(0, -1)], ["▼", Vector2(87, -112), Vector2(0, 1)]]
-	for spec in specs:
-		var b := Button.new()
-		b.text = spec[0]
-		b.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
-		b.position = spec[1]
-		b.size = Vector2(72, 72)
-		b.add_theme_font_size_override("font_size", 30)
-		var dir: Vector2 = spec[2]
-		b.button_down.connect(func() -> void: player.touch_move += dir)
-		b.button_up.connect(func() -> void: player.touch_move -= dir)
-		hud_layer.add_child(b)
-	var action_b := Button.new()
-	action_b.text = "✋"
-	action_b.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	action_b.position = Vector2(-330, -150)
-	action_b.size = Vector2(84, 84)
-	action_b.add_theme_font_size_override("font_size", 36)
-	action_b.pressed.connect(func() -> void: _do_action())
-	hud_layer.add_child(action_b)
+	touch = TouchControls.new()
+	touch.name = "TouchControls"
+	add_child(touch)
+	touch.set_mode("hidden")
+	touch.action_pressed.connect(func() -> void:
+		touch.vibrate(18)
+		_do_action())
+	touch.punch_pressed.connect(func() -> void:
+		touch.vibrate(25)
+		_punch())
+	touch.jump_pressed.connect(func() -> void: player.jump())
+	touch.map_pressed.connect(func() -> void:
+		if started and not dialog_open and not paused_game:
+			_toggle_map(not map_panel.visible))
+	touch.pause_pressed.connect(func() -> void:
+		if started and not dialog_open:
+			_toggle_pause(not paused_game))
+	touch.diary_pressed.connect(func() -> void:
+		objective_visible = not objective_visible
+		_update_hud())
+	touch.camera_pressed.connect(func() -> void:
+		player.spring.spring_length = 4.5 if player.spring.spring_length > 8.0 else 10.5
+		_toast("📷 Cámara: " + ("cerca" if player.spring.spring_length < 8.0 else "lejos")))
+	touch.honk_pressed.connect(func() -> void: _honk())
+	touch.siren_pressed.connect(func() -> void:
+		if current_vehicle and current_vehicle.is_police:
+			current_vehicle.siren_on = not current_vehicle.siren_on)
+	touch.exit_vehicle_pressed.connect(func() -> void:
+		if boat_mode:
+			_exit_boat()
+		elif current_vehicle:
+			_exit_vehicle())
+	touch.camera_dragged.connect(func(relative: Vector2) -> void:
+		_camera_free_timer = 2.5
+		player.camera_drag(relative))
+	touch.camera_zoom.connect(func(factor: float) -> void: player.camera_zoom_by(factor))
+	fps_label = Label.new()
+	fps_label.position = Vector2(18, 92)
+	fps_label.add_theme_font_size_override("font_size", 20)
+	fps_label.add_theme_color_override("font_color", Color(0.65, 1.0, 0.65))
+	fps_label.visible = false
+	hud_layer.add_child(fps_label)
+	if touch.touch_available():
+		_place_minimap_for_touch()
+
+func _place_minimap_for_touch() -> void:
+	# Minimapa bajo los botones superiores para no tapar Acción/pedales.
+	minimap.anchor_left = 1.0
+	minimap.anchor_right = 1.0
+	minimap.anchor_top = 0.0
+	minimap.anchor_bottom = 0.0
+	minimap.offset_left = -158
+	minimap.offset_right = -14
+	minimap.offset_top = 118
+	minimap.offset_bottom = 262
+
+func _touch_mode() -> String:
+	if not started or dialog_open or paused_game or map_panel.visible or start_panel.visible:
+		return "hidden"
+	if boat_mode:
+		return "boat"
+	if current_vehicle:
+		return "vehicle"
+	if player.swim_mode:
+		return "swim"
+	return "foot"
+
+func _refresh_touch_mode() -> void:
+	if touch:
+		touch.set_mode(_touch_mode())
 
 func _show_start(_first: bool) -> void:
 	start_panel.visible = true
+	_refresh_touch_mode()
 	player.control_enabled = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
@@ -701,6 +789,7 @@ func _start_game() -> void:
 	start_panel.visible = false
 	started = true
 	player.control_enabled = true
+	_refresh_touch_mode()
 	_start_music()
 	if not mohamed_done:
 		_mohamed_scene()
@@ -726,12 +815,14 @@ func _open_dialog(title: String, text: String, options: Array) -> void:
 			_close_dialog()
 			callback.call())
 	dialog_panel.visible = true
+	_refresh_touch_mode()
 
 func _close_dialog() -> void:
 	dialog_panel.visible = false
 	dialog_open = false
 	if started and not paused_game:
-		player.control_enabled = current_vehicle == null
+		player.control_enabled = current_vehicle == null and not boat_mode
+	_refresh_touch_mode()
 
 func _mohamed_scene() -> void:
 	_open_dialog("Mohamed", "Un vecino de pelo rizado se te acerca en la Plaza de España.\n\n«Amego, ¿tienes un segarro?»",
@@ -744,6 +835,8 @@ func _mohamed_scene() -> void:
 func _mohamed_death() -> void:
 	death_overlay.visible = true
 	player.control_enabled = false
+	if touch:
+		touch.set_mode("hidden")
 	await get_tree().create_timer(2.2).timeout
 	death_overlay.visible = false
 	player.global_position = PLAZA_ESPANA + Vector3(0, 1, 6)
@@ -822,11 +915,15 @@ func _nearest_interactable() -> Dictionary:
 				best = {"id": "vehicle", "label": "Acción: subir al " + v.display_name,
 					"pos": v.global_position, "vehicle": v}
 				best_dist = d
+	elif boat_mode:
+		best = {"id": "exit_boat", "label": "Acción: bajar de la barca", "pos": pos}
 	else:
 		best = {"id": "exit_vehicle", "label": "Acción: bajar del coche", "pos": pos}
 	return best
 
 func _actor_pos() -> Vector3:
+	if boat_mode and v3_world:
+		return v3_world.boat_pos
 	return current_vehicle.global_position if current_vehicle else player.global_position
 
 func _do_action() -> void:
@@ -836,7 +933,49 @@ func _do_action() -> void:
 	if item.is_empty():
 		return
 	var id_value: String = item["id"]
-	if id_value.begins_with("door:"):
+	if id_value == "barca":
+		_enter_boat()
+	elif id_value == "exit_boat":
+		_exit_boat()
+	elif id_value == "embarcadero_pesca":
+		_fishing_action()
+	elif id_value == "rompida_tambor":
+		_toast(v3_world.start_fiesta("rompida"))
+		_drum_action()
+	elif id_value == "pilar_toro":
+		_toast(v3_world.start_fiesta("pilar"))
+	elif id_value == "san_anton_hoguera":
+		_toast(v3_world.start_fiesta("san_anton"))
+		if _cooldown_ok("patatas", 60.0):
+			health = minf(100.0, health + 18.0)
+			_toast("🥔 Patatas asadas en la hoguera de San Antón. +18 salud")
+			_update_hud()
+	elif id_value == "fiesta_info":
+		_open_dialog("Fiestas del pueblo", v3_world.fiesta_calendar_text().replace("[b]", "").replace("[/b]", ""),
+			[["🥁 Celebrar la Rompida ahora", func() -> void: _toast(v3_world.start_fiesta("rompida"))],
+			["🐂 Pilar: encierro de cartón", func() -> void: _toast(v3_world.start_fiesta("pilar"))],
+			["🔥 San Antón: hogueras", func() -> void: _toast(v3_world.start_fiesta("san_anton"))],
+			["🎄 Luces de Navidad", func() -> void: _toast(v3_world.start_fiesta("navidad"))],
+			["Cerrar", func() -> void: pass]])
+	elif id_value.begins_with("v3:") and v3_economy and id_value in ["v3:garaje_ampliado", "v3:casa_alcaniz", "v3:casa_andorra", "v3:negocio_kebab", "v3:mercado_melocoton", "v3:mercado_comprar", "v3:taller", "v3:taller_motor", "v3:autoescuela", "v3:bomberos_manguera"]:
+		var msg := v3_economy.handle_action(id_value, self)
+		if msg != "":
+			_toast(msg, 5.0)
+		_update_hud()
+		_save_game()
+	elif id_value == "v3:presa":
+		_toast("🌊 Presa del embalse de Calanda. Coronación transitable, vistas de postal.")
+	elif id_value == "v3:mirador_embalse":
+		_photo_action("foto_embalse")
+	elif id_value == "v3:huerta_melocoton":
+		_toast("🍑 Melocotoneros de la huerta. En primavera, flor rosa; en verano, a vender cajas al mercado.")
+	elif id_value == "v3:pena_pilar":
+		_toast("🎉 Peña del Pilar: verbena, banderines y el toro de cartón cerca.")
+	elif id_value == "v3:arbol_navidad":
+		_toast(v3_world.start_fiesta("navidad"))
+	elif id_value == "v3:embalse_cartel":
+		_toast("🚣 Embalse de Calanda: nada, rema y pesca. La barca «La Guadalope» te espera en el embarcadero.")
+	elif id_value.begins_with("door:"):
 		_enter_interior(id_value.trim_prefix("door:"))
 	elif id_value.begins_with("exit:"):
 		_exit_interior(id_value.trim_prefix("exit:"))
@@ -923,8 +1062,13 @@ func _do_action() -> void:
 		for prop in vandal_props:
 			prop["done"] = false
 			(prop["node"] as Node3D).rotation = Vector3.ZERO
+		day_index += 1
+		var income := v3_economy.daily_income(day_index) if v3_economy else 0
+		if income > 0:
+			money += income
 		_save_game()
-		_toast("Duermes en tu casa de la calle Virgen del Campo. Partida guardada 🏠")
+		_toast("Duermes en tu casa de la calle Virgen del Campo. Partida guardada 🏠" +
+			(" Tu kebab ha ingresado %d € 🌯" % income if income > 0 else ""), 5.0)
 		_update_hud()
 	elif id_value == "termica":
 		_reward(0, "Central térmica de Andorra (1979–2020). Aquí sigue en pie 🏭")
@@ -1226,6 +1370,7 @@ func _enter_vehicle(v: GameVehicle, already_crime: bool = false) -> void:
 		_commit_crime(1, "Coche ajeno «prestado» sin permiso 🔑")
 	_attach_headlight(v)
 	_toast("Conduciendo: " + v.display_name + " · WASD + espacio derrape · H claxon · L faros · E bajar")
+	_refresh_touch_mode()
 	_update_hud()
 
 func _attach_headlight(v: GameVehicle) -> void:
@@ -1280,6 +1425,7 @@ func _honk() -> void:
 func _exit_vehicle() -> void:
 	if current_vehicle == null:
 		return
+	var v := current_vehicle
 	var side := current_vehicle.global_transform.basis.x
 	player.global_position = current_vehicle.global_position + side * 2.4 + Vector3(0, 1.0, 0)
 	player.yaw = current_vehicle.rotation.y + PI
@@ -1290,7 +1436,34 @@ func _exit_vehicle() -> void:
 	player.set_collision_enabled(true)
 	player.set_physics_process(true)
 	player.control_enabled = true
+	v.clear_touch_input()
+	_refresh_touch_mode()
 	_update_hud()
+
+func _enter_boat() -> void:
+	if current_vehicle:
+		_toast("Baja del coche para subir a la barca 🚣")
+		return
+	boat_mode = true
+	v3_world.set_boat_occupied(true)
+	player.visible = true
+	player.set_collision_enabled(false)
+	player.set_physics_process(false)
+	player.control_enabled = false
+	player.global_position = v3_world.boat_pos + Vector3(0, 0.55, 0)
+	_refresh_touch_mode()
+	_toast("🚣 En la barca «La Guadalope»: rema con W/S o los pedales, vira con A/D, E para bajar. Pesca desde la barca con E cerca del embarcadero.", 6.0)
+
+func _exit_boat() -> void:
+	boat_mode = false
+	v3_world.set_boat_occupied(false)
+	player.global_position = v3_world.boat_pos + Vector3(2.2, 1.2, 0)
+	player.velocity = Vector3.ZERO
+	player.set_collision_enabled(true)
+	player.set_physics_process(true)
+	player.control_enabled = true
+	_refresh_touch_mode()
+	_toast("🚣 Barca amarrada (o eso crees).")
 
 func _add_stars(amount: int, reason: String) -> void:
 	stars = clampi(stars + amount, 0, 5)
@@ -1310,6 +1483,8 @@ func _punch() -> void:
 
 func _teleport(pos: Vector3) -> void:
 	_toggle_map(false)
+	if boat_mode:
+		_exit_boat()
 	if current_vehicle:
 		current_vehicle.global_position = pos + Vector3(0, 1.2, 0)
 		current_vehicle.linear_velocity = Vector3.ZERO
@@ -1321,6 +1496,7 @@ func _teleport(pos: Vector3) -> void:
 
 func _toggle_map(open: bool) -> void:
 	map_panel.visible = open
+	_refresh_touch_mode()
 	if open:
 		big_map.player_pos = _actor_pos()
 		big_map.markers = [{"pos": _mission_dest(), "color": Color(1, 0.85, 0.3)}]
@@ -1381,7 +1557,7 @@ func _pause_section(section: String) -> void:
 		"resume":
 			_toggle_pause(false)
 		"controls":
-			pause_content.text = "[b]Cómo jugar[/b]\n\nWASD / flechas: moverse y conducir\nRatón: cámara (clic en el juego para capturar, Esc libera)\nShift: correr · Espacio: saltar / derrapar\n[b]E[/b]: acción contextual (hablar, puertas de interiores, máquinas, carterismo por la espalda)\n[b]F[/b]: puñetazo · [b]G[/b]: sirena · [b]H[/b]: claxon · [b]L[/b]: faros\n[b]Tab o M[/b]: mapa y teletransporte por etiquetas\n[b]J[/b]: objetivo (oculto por defecto) · [b]N[/b]: música · [b]1-4[/b]: calidad\nEsc: pausa\n\nInteriores sin pantallas: iglesia, Centro Buñuel, bar, tu casa, 3 kebabs, laboratorio y Museo Minero. Delitos de comedia: testigos dan estrellas; escabullirte las baja; al detenerte, multa + botín confiscado."
+			pause_content.text = "[b]Cómo jugar[/b]\n\n[b]En móvil[/b]: joystick flotante (a fondo corre), arrastre para cámara, pellizco zoom, botón Acción grande, pedales en coche/barca, botones de mapa/pausa/diario. Ajustes en Pausa → Controles móviles.\n\nWASD / flechas: moverse y conducir\nRatón: cámara (clic en el juego para capturar, Esc libera)\nShift: correr · Espacio: saltar / derrapar\n[b]E[/b]: acción contextual (hablar, puertas de interiores, máquinas, carterismo por la espalda)\n[b]F[/b]: puñetazo · [b]G[/b]: sirena · [b]H[/b]: claxon · [b]L[/b]: faros\n[b]Tab o M[/b]: mapa y teletransporte por etiquetas\n[b]J[/b]: objetivo (oculto por defecto) · [b]N[/b]: música · [b]1-4[/b]: calidad\nEsc: pausa\n\nInteriores sin pantallas: iglesia, Centro Buñuel, bar, tu casa, 3 kebabs, laboratorio y Museo Minero. Delitos de comedia: testigos dan estrellas; escabullirte las baja; al detenerte, multa + botín confiscado."
 		"world":
 			pause_content.text = "[b]El mundo[/b]\n\n[b]Calanda[/b] con calles, edificios, ríos y huerta reales de OpenStreetMap (%d edificios OSM, %d vías). Como OSM apenas mapea viviendas aquí, el casco se completa con casas procedurales junto a las calles reales.\n\n[b]Alcañiz[/b] (NE) y [b]Andorra[/b] (NO) son distritos OSM reales a distancia comprimida, unidos por carretera. En Alcañiz hay 3 kebabs; en Andorra, la central térmica como complejo visitable.\n\n[b]La Calandina[/b] está junto a su nodo real en OSM, con Don Manolito, la TORBA, el laboratorio, la VULCAPALOTS y su plantilla." % [int(stats.get("buildings", 0)), int(stats.get("roads", 0))]
 		"missions":
@@ -1399,6 +1575,31 @@ func _pause_section(section: String) -> void:
 		"quality":
 			pause_content.text = "[b]Calidad gráfica[/b]\n\nActual: [b]%s[/b]\n\nPulsa 1/2/3/4 o los botones de abajo en el menú…\n\nBaja: escala 0.65, sin SSAO/glow, sombras cortas\nMedia: escala 0.85, glow suave\nAlta: escala 1.0, SSAO + glow, sombras 420 m\nUltra: escala 1.15, SSAO/SSR, sombras 650 m, MSAA x4" % quality_names[quality]
 			# Botones de calidad reutilizando el diálogo no; teclas 1-4 documentadas.
+		"fiestas":
+			pause_content.text = v3_world.fiesta_calendar_text() + "\n\nPulsa otra vez esta sección para celebrar la Rompida ahora mismo, o usa el cartel de fiestas en la plaza para elegir."
+			if _fiesta_armed:
+				_fiesta_armed = false
+				_toggle_pause(false)
+				_toast(v3_world.start_fiesta("rompida"), 6.0)
+			else:
+				_fiesta_armed = true
+		"clima":
+			var modes := ["auto", "despejado", "cierzo", "lluvia", "niebla", "nieve", "tormenta"]
+			var idx := modes.find(weather_mode)
+			weather_mode = modes[(idx + 1) % modes.size()]
+			var msg := v3_world.set_weather(weather_mode)
+			pause_content.text = "[b]Clima y estaciones[/b]\n\nModo: [b]%s[/b] · Estación: [b]%s[/b]\n\n%s\n\nPulsa esta sección para cambiar: automático → despejado → cierzo → lluvia → niebla → nieve → tormenta. Las estaciones siguen la fecha real: melocotoneros en flor en primavera, ocres en otoño, luces en diciembre." % [weather_mode, v3_world.season, msg]
+			_save_game()
+		"economia":
+			pause_content.text = v3_economy.economy_text() + "\n\n" + v3_economy.prices_text()
+		"movil":
+			pause_content.text = "[b]Controles móviles[/b]\n\nJoystick flotante donde pongas el pulgar (a fondo = correr), arrastre con el otro dedo para la cámara, pellizco para zoom, botón de Acción grande contextual y pedales en vehículo/barca. Multitáctil real.\n\nPulsa esta sección para abrir los ajustes táctiles (zurdo, sensibilidad, tamaño, inclinación, forzar HUD, medidor FPS)."
+			if _movil_armed:
+				_movil_armed = false
+				_toggle_pause(false)
+				_touch_settings_dialog()
+			else:
+				_movil_armed = true
 		"sound":
 			music_on = not music_on
 			pause_content.text = "[b]Sonido[/b]\n\nMúsica procedural de guitarra: [b]%s[/b]\n\nVuelve a pulsar esta sección o la tecla N para cambiarla." % ("activada" if music_on else "silenciada")
@@ -1433,9 +1634,44 @@ func _toggle_pause(open: bool) -> void:
 	paused_game = open
 	pause_panel.visible = open
 	get_tree().paused = open
+	_refresh_touch_mode()
 	if open:
 		_pause_section("controls")
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func _touch_settings_dialog() -> void:
+	var s := touch.get_settings()
+	_open_dialog("Controles móviles",
+		"Zurdo: %s · Sensibilidad: %.1f · Botones: %.1f×\nInclinación para girar: %s · HUD forzado: %s · FPS: %s" % [
+			"sí" if s["left_handed"] else "no", float(s["sensitivity"]), float(s["button_scale"]),
+			"sí" if s["tilt_steering"] else "no", "sí" if s["force"] else "no",
+			"sí" if fps_visible else "no"],
+		[["↔️ Zurdo sí/no", func() -> void:
+			touch.apply_settings({"left_handed": not bool(touch.get_settings()["left_handed"])})
+			_save_game(); _touch_settings_dialog()],
+		["🎚️ Sensibilidad +", func() -> void:
+			touch.apply_settings({"sensitivity": clampf(float(touch.get_settings()["sensitivity"]) + 0.2, 0.4, 2.4)})
+			_save_game(); _touch_settings_dialog()],
+		["🎚️ Sensibilidad −", func() -> void:
+			touch.apply_settings({"sensitivity": clampf(float(touch.get_settings()["sensitivity"]) - 0.2, 0.4, 2.4)})
+			_save_game(); _touch_settings_dialog()],
+		["🔘 Botones más grandes/pequeños", func() -> void:
+			var cur := float(touch.get_settings()["button_scale"])
+			touch.apply_settings({"button_scale": 0.85 if cur > 1.25 else cur + 0.2})
+			_save_game(); _touch_settings_dialog()],
+		["📐 Girar inclinando sí/no", func() -> void:
+			touch.apply_settings({"tilt_steering": not bool(touch.get_settings()["tilt_steering"])})
+			_save_game(); _touch_settings_dialog()],
+		["👆 Forzar HUD táctil sí/no", func() -> void:
+			touch.apply_settings({"force": not bool(touch.get_settings()["force"])})
+			if bool(touch.get_settings()["force"]):
+				_place_minimap_for_touch()
+			_save_game(); _refresh_touch_mode(); _touch_settings_dialog()],
+		["📈 Medidor FPS sí/no", func() -> void:
+			fps_visible = not fps_visible
+			fps_label.visible = fps_visible
+			_save_game(); _touch_settings_dialog()],
+		["Cerrar", func() -> void: _refresh_touch_mode()]])
 
 func _apply_quality(level: int, announce: bool = true) -> void:
 	quality = clampi(level, 0, 3)
@@ -1454,6 +1690,8 @@ func _apply_quality(level: int, announce: bool = true) -> void:
 		player.camera.far = [1400.0, 1900.0, 2600.0, 3400.0][quality]
 	if world and world.vegetation:
 		world.set_vegetation_quality(quality)
+	if v3_world:
+		v3_world.apply_quality(quality)
 	if announce:
 		_toast("🎨 Calidad gráfica: " + quality_names[quality])
 	_save_game()
@@ -1473,6 +1711,11 @@ func _save_game() -> void:
 	cfg.set_value("game", "diary", diary)
 	cfg.set_value("game", "fish_caught", fish_caught)
 	cfg.set_value("game", "crimes_done", crimes_done)
+	cfg.set_value("v3", "economy_state", v3_economy.state if v3_economy else {})
+	cfg.set_value("v3", "touch_settings", touch.get_settings() if touch else {})
+	cfg.set_value("v3", "day_index", day_index)
+	cfg.set_value("v3", "weather_mode", weather_mode)
+	cfg.set_value("v3", "fps_visible", fps_visible)
 	cfg.save("user://bunuel_city_enhanced.cfg")
 
 func _load_save() -> void:
@@ -1497,6 +1740,22 @@ func _load_save() -> void:
 	diary = cfg.get_value("game", "diary", [])
 	fish_caught = int(cfg.get_value("game", "fish_caught", 0))
 	crimes_done = int(cfg.get_value("game", "crimes_done", 0))
+	if v3_economy:
+		var saved_state: Dictionary = cfg.get_value("v3", "economy_state", {})
+		if not saved_state.is_empty():
+			for k in saved_state.keys():
+				v3_economy.state[k] = saved_state[k]
+	if touch:
+		var saved_touch: Dictionary = cfg.get_value("v3", "touch_settings", {})
+		if not saved_touch.is_empty():
+			touch.apply_settings(saved_touch)
+	day_index = int(cfg.get_value("v3", "day_index", 0))
+	weather_mode = String(cfg.get_value("v3", "weather_mode", "auto"))
+	if v3_world and weather_mode != "auto":
+		v3_world.set_weather(weather_mode)
+	fps_visible = bool(cfg.get_value("v3", "fps_visible", false))
+	if fps_label:
+		fps_label.visible = fps_visible
 	var pos: Vector3 = cfg.get_value("game", "player_pos", PLAZA_ESPANA + Vector3(0, 1, 6))
 	if pos.length() < 6000.0:
 		player.global_position = pos + Vector3(0, 0.5, 0)
@@ -1600,12 +1859,21 @@ func _process(delta: float) -> void:
 	if not started:
 		_update_sky(delta)
 		return
+	_prev_time_hours = time_hours
 	time_hours = fmod(time_hours + delta / 90.0, 24.0)
+	if time_hours < _prev_time_hours:
+		day_index += 1
+		var income := v3_economy.daily_income(day_index) if v3_economy else 0
+		if income > 0:
+			money += income
+			_toast("🌯 Tu kebab ingresa %d € del día" % income)
+			_update_hud()
 	_update_sky(delta)
 	_update_traffic(delta)
 	_update_police(delta)
 	_update_activities(delta)
 	_update_dogs(delta)
+	_update_v3(delta)
 	_update_headlight()
 	_check_mission()
 	_check_eyes()
@@ -1619,6 +1887,11 @@ func _process(delta: float) -> void:
 				gitano_cooldown = 25.0
 	var item := _nearest_interactable()
 	prompt_label.text = ("[E] " + item["label"]) if not item.is_empty() and not dialog_open else ""
+	if touch:
+		touch.set_action_label(String(item["label"]) if not item.is_empty() and not dialog_open else "")
+		if touch.is_active():
+			prompt_label.text = ""
+		_refresh_touch_mode()
 	minimap.player_pos = _actor_pos()
 	minimap.view_yaw = player.camera_yaw() if current_vehicle == null else current_vehicle.rotation.y + PI
 	minimap.markers = [{"pos": _mission_dest(), "color": Color(1, 0.85, 0.3)}]
@@ -1630,6 +1903,66 @@ func _process(delta: float) -> void:
 		save_timer = 0.0
 		_save_game()
 		_update_hud()
+
+func _update_v3(delta: float) -> void:
+	_camera_free_timer = maxf(0.0, _camera_free_timer - delta)
+	if v3_world:
+		v3_world.update(delta, _actor_pos())
+	if v3_economy:
+		v3_economy.update(delta, _actor_pos())
+		if v3_economy.last_event != "":
+			_toast(v3_economy.last_event, 5.0)
+			v3_economy.last_event = ""
+			_update_hud()
+			_save_game()
+	# Nado: entrar/salir del agua del embalse o los vados.
+	if not boat_mode and current_vehicle == null and started:
+		var in_water := v3_world.is_in_water(player.global_position)
+		if in_water and not player.swim_mode:
+			player.swim_mode = true
+			_toast("🏊 ¡Al agua! Nada con el joystick/WASD, sube/baja con los botones o Espacio/Shift. Cuidado con el aire buceando.", 5.0)
+			_refresh_touch_mode()
+		elif not in_water and player.swim_mode:
+			player.swim_mode = false
+			swim_air = 12.0
+			_refresh_touch_mode()
+		if player.swim_mode:
+			var level := v3_world.water_level_at(player.global_position)
+			if player.global_position.y < level - 0.85:
+				swim_air -= delta
+				if swim_air < 4.0:
+					_toast("🫧 ¡Aire! Sube a la superficie (%d s)" % int(ceilf(swim_air)), 1.2)
+				if swim_air <= 0.0:
+					health = maxf(5.0, health - 12.0)
+					player.global_position.y = level + 0.4
+					swim_air = 6.0
+					_toast("🫧 Sales tosiendo. El embalse no perdona el buceo largo.", 4.0)
+					_update_hud()
+			else:
+				swim_air = minf(12.0, swim_air + delta * 3.0)
+	# Barca: el jugador/cámara sigue a la barca.
+	if boat_mode and v3_world:
+		player.global_position = v3_world.boat_pos + Vector3(0, 0.55, 0)
+		if _camera_free_timer <= 0.0 and v3_world.boat:
+			player.yaw = lerp_angle(player.yaw, v3_world.boat.rotation.y + PI, delta * 1.8)
+			player._update_camera_rotation()
+	# FPS y bajada automática de calidad si el móvil sufre.
+	_fps_accum += delta
+	_fps_frames += 1
+	if _fps_accum >= 0.5:
+		var fps := float(_fps_frames) / _fps_accum
+		if fps_label:
+			fps_label.text = "FPS %d · %s" % [int(roundf(fps)), quality_names[quality]]
+		if started and fps < 26.0 and quality > 0:
+			_low_fps_time += _fps_accum
+			if _low_fps_time > 4.0:
+				_low_fps_time = 0.0
+				_apply_quality(quality - 1)
+				_toast("🎨 Calidad bajada a " + quality_names[quality] + " para mantener la fluidez", 4.0)
+		else:
+			_low_fps_time = 0.0
+		_fps_accum = 0.0
+		_fps_frames = 0
 
 func _update_activities(delta: float) -> void:
 	# Pesca: espera -> pica (ventana corta) -> se escapa.
@@ -1675,6 +2008,25 @@ func _update_activities(delta: float) -> void:
 				npc.global_position += rel.normalized() * delta * 3.4
 
 func _physics_process(delta: float) -> void:
+	if touch and player:
+		player.external_move = touch.move_vector
+		player.touch_sprint = touch.sprinting
+		player.swim_vertical = touch.swim_vertical
+	if boat_mode and started and not dialog_open and not paused_game:
+		var b_throttle := 0.0
+		var b_steer := 0.0
+		if Input.is_physical_key_pressed(KEY_W) or Input.is_physical_key_pressed(KEY_UP):
+			b_throttle += 1.0
+		if Input.is_physical_key_pressed(KEY_S) or Input.is_physical_key_pressed(KEY_DOWN):
+			b_throttle -= 1.0
+		if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT):
+			b_steer += 1.0
+		if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
+			b_steer -= 1.0
+		if touch:
+			b_throttle = clampf(b_throttle + touch.vehicle_throttle, -1.0, 1.0)
+			b_steer = clampf(b_steer + touch.vehicle_steer, -1.0, 1.0)
+		v3_world.drive_boat(delta, b_throttle, b_steer)
 	if current_vehicle and started and not dialog_open and not paused_game:
 		var throttle := 0.0
 		var steer := 0.0
@@ -1686,14 +2038,22 @@ func _physics_process(delta: float) -> void:
 			steer += 1.0
 		if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
 			steer -= 1.0
+		if touch:
+			throttle = clampf(throttle + touch.vehicle_throttle, -1.0, 1.0)
+			steer = clampf(steer + touch.vehicle_steer, -1.0, 1.0)
+			current_vehicle.touch_throttle = touch.vehicle_throttle
+			current_vehicle.touch_steer = touch.vehicle_steer
+			current_vehicle.touch_handbrake = touch.handbrake
 		if smoke_throttle != 0.0:
 			throttle = smoke_throttle
 			steer = 0.12
-		current_vehicle.drive(delta, throttle, steer, Input.is_physical_key_pressed(KEY_SPACE))
+		current_vehicle.drive(delta, throttle, steer,
+			Input.is_physical_key_pressed(KEY_SPACE) or (touch != null and touch.handbrake))
 		# La cámara del jugador sigue al coche.
 		player.global_position = current_vehicle.global_position + Vector3(0, 0.6, 0)
-		player.yaw = lerp_angle(player.yaw, current_vehicle.rotation.y + PI, delta * 2.2)
-		player._update_camera_rotation()
+		if _camera_free_timer <= 0.0:
+			player.yaw = lerp_angle(player.yaw, current_vehicle.rotation.y + PI, delta * 2.2)
+			player._update_camera_rotation()
 
 func _update_sky(_delta: float) -> void:
 	var sun_angle := (time_hours - 6.0) / 12.0 * PI
@@ -1972,6 +2332,73 @@ func _run_smoke_test() -> void:
 		" eyes_taken=", eyes_taken, " money=", money)
 	check.call("vehicle_drives", moved > 3.0 and car.global_position.y > -1.0)
 	_exit_vehicle()
+	# --- v3: táctil, agua/barca, fiestas, clima, economía, vehículos nuevos
+	var touch_sim: Dictionary = touch.simulate_for_test()
+	check.call("touch_simulate", bool(touch_sim.get("ok", false)))
+	if current_vehicle:  # la acción simulada puede subir al coche cercano
+		_exit_vehicle()
+		stars = 0
+		loot = 0
+	var world_smoke: Dictionary = v3_world.smoke()
+	var world_ok := true
+	for k in world_smoke.keys():
+		world_ok = world_ok and bool(world_smoke[k])
+	check.call("v3_world_smoke", world_ok)
+	var eco_smoke: Dictionary = v3_economy.smoke(self)
+	check.call("v3_economy_smoke", bool(eco_smoke.get("ok", false)))
+	check.call("new_vehicles", v3_economy.new_vehicles.size() == 3)
+	# Nadar: teleport al embalse y comprobar modo nado.
+	player.global_position = v3_world.swim_zone_center + Vector3(0, 0.2, 0)
+	player.velocity = Vector3.ZERO
+	for i in range(20):
+		await get_tree().physics_frame
+		_update_v3(0.016)
+	check.call("swim_mode", player.swim_mode)
+	player.swim_mode = false
+	# Barca: subir, remar y bajar.
+	v3_world.boat_pos = v3_world.swim_zone_center
+	player.global_position = v3_world.boat_pos + Vector3(1.5, 0.6, 0)
+	await get_tree().physics_frame
+	_enter_boat()
+	var boat_start := v3_world.boat_pos
+	for i in range(90):
+		v3_world.drive_boat(0.016, 1.0, 0.15)
+		await get_tree().physics_frame
+	check.call("boat_drives", boat_mode and v3_world.boat_pos.distance_to(boat_start) > 1.0)
+	_exit_boat()
+	check.call("boat_exit", not boat_mode)
+	# Fiesta y clima por API.
+	check.call("fiesta_rompida", v3_world.start_fiesta("rompida") != "")
+	check.call("clima_lluvia_nieve", v3_world.set_weather("lluvia") != "" and v3_world.set_weather("nieve") != "")
+	v3_world.set_weather("auto")
+	weather_mode = "auto"
+	# Comprar negocio por handle_action (con dinero de sobra) y restaurar estado.
+	var eco_state_backup: Dictionary = v3_economy.state.duplicate(true)
+	money = maxi(money, 3000)
+	var buy_msg := v3_economy.handle_action("v3:negocio_kebab", self)
+	check.call("buy_kebab_business", buy_msg != "" and int(v3_economy.state.get("negocio_nivel", 0)) >= 1)
+	v3_economy.state = eco_state_backup
+	# Quad conducido con física (vehículo nuevo).
+	var quad: GameVehicle = v3_economy.new_vehicles[0]
+	quad.global_position = Vector3(120, 1.6, -320)
+	quad.rotation = Vector3.ZERO
+	quad.linear_velocity = Vector3.ZERO
+	quad.sleeping = false
+	player.global_position = quad.global_position + Vector3(2.5, 0.5, 0)
+	for i in range(40):
+		await get_tree().physics_frame
+	garage_saved = {"name": quad.display_name}
+	_enter_vehicle(quad)
+	var quad_start := quad.global_position
+	smoke_throttle = 1.0
+	for i in range(180):
+		await get_tree().physics_frame
+	smoke_throttle = 0.0
+	check.call("quad_drives", quad.global_position.distance_to(quad_start) > 2.0 and quad.global_position.y > -1.0)
+	_exit_vehicle()
+	stars = 0
+	loot = 0
+	player.global_position = PLAZA_ESPANA + Vector3(0, 1, 6)
 	# Calidades 0..3 sin romper.
 	for q in range(4):
 		_apply_quality(q, false)
@@ -1995,7 +2422,7 @@ func _run_smoke_test() -> void:
 	get_tree().quit()
 
 
-func _take_screenshot(path: String) -> void:
+func _take_screenshot(path: String, touch_hud: bool = false) -> void:
 	started = true
 	mohamed_done = true
 	start_panel.visible = false
@@ -2006,6 +2433,11 @@ func _take_screenshot(path: String) -> void:
 	player.spring.spring_length = 10.0
 	player._update_camera_rotation()
 	_apply_quality(0, false)
+	if touch_hud and touch:
+		touch.apply_settings({"force": true})
+		_place_minimap_for_touch()
+		touch.set_mode("foot")
+		touch.set_action_label("Acción: hablar con Mohamed")
 	for i in range(8):
 		await get_tree().process_frame
 	await RenderingServer.frame_post_draw

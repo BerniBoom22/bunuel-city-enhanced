@@ -1,7 +1,8 @@
 class_name GameVehicle
 extends VehicleBody3D
 ## Coche con física VehicleBody3D de Godot (suspensión, tracción, derrape).
-## Carrocería low-poly cuidada con variantes (sedan|hatch|pickup|van), faros
+## Carrocería low-poly cuidada con variantes (sedan|hatch|pickup|van y,
+## v3, quad|tractor|bomberos vía opts["variant"] o por nombre), faros
 ## emisivos + SpotLight solo cuando está ocupado/patrulla, sirena con luces
 ## parpadeantes y claxon procedural.
 ##
@@ -9,12 +10,18 @@ extends VehicleBody3D
 ##      speed_kmh() · set_headlights(on) · set_siren(on) · honk()
 ##      occupied / siren_on / is_police / display_name (compatibilidad con main)
 ## Teclas con ocupante: H claxon, L faros. Grupo: "vehicles".
+## Táctil: main copia TouchControls a touch_throttle/touch_steer/
+## touch_handbrake y los suma al teclado antes de llamar a drive()
+## (throttle +1 acelerar/-1 freno-atrás, steer +1 izquierda/-1 derecha).
 
 var display_name := "Coche"
 var is_police := false
 var occupied := false
 var siren_on := false
 var headlights_on := false
+var touch_throttle := 0.0
+var touch_steer := 0.0
+var touch_handbrake := false
 var variant := "sedan"
 var max_engine := 460.0
 var wheel_fl: VehicleWheel3D
@@ -95,7 +102,13 @@ static func create(color: Color, police: bool = false, vehicle_name: String = "C
 	var lower_name := vehicle_name.to_lower()
 	v.variant = String(opts.get("variant", ""))
 	if v.variant == "":
-		if lower_name.contains("furgoneta") or lower_name.contains("van"):
+		if lower_name.contains("quad"):
+			v.variant = "quad"
+		elif lower_name.contains("tractor"):
+			v.variant = "tractor"
+		elif lower_name.contains("bomberos"):
+			v.variant = "bomberos"
+		elif lower_name.contains("furgoneta") or lower_name.contains("van"):
 			v.variant = "van"
 		elif lower_name.contains("pickup"):
 			v.variant = "pickup"
@@ -103,6 +116,21 @@ static func create(color: Color, police: bool = false, vehicle_name: String = "C
 			v.variant = ["sedan", "sedan", "hatch", "pickup"][randi() % 4]
 		else:
 			v.variant = "sedan"
+	# v3: masa/motor coherentes con el tamaño visual de cada variante nueva.
+	# La física sigue siendo la misma (dirección delantera, tracción trasera);
+	# el radio de rueda se compensa con wheel_rest_length en _build_special
+	# para que la altura de marcha no cambie. Compromiso documentado: el
+	# quad no es 4x4 y el tractor no tiene marchas cortas, solo más masa.
+	match v.variant:
+		"quad":
+			v.mass = 70.0
+			v.max_engine = 320.0
+		"tractor":
+			v.mass = 240.0
+			v.max_engine = 380.0
+		"bomberos":
+			v.mass = 280.0
+			v.max_engine = 560.0
 	v._build(color, police)
 	return v
 
@@ -117,6 +145,11 @@ func _build(color: Color, police: bool) -> void:
 	_headlight_mat = MaterialsFactory.solid(Color(1, 0.95, 0.78), 0.25, 0.2, 0.6)
 	_reverse_mat = MaterialsFactory.solid(Color(0.92, 0.95, 0.98), 0.3, 0.2, 0.15)
 	var brake_mat := MaterialsFactory.solid(Color(0.65, 0.06, 0.08), 0.3, 0.2, 0.7)
+
+	# v3: variantes con silueta propia (colisión y ruedas a su tamaño).
+	if variant in ["quad", "tractor", "bomberos"]:
+		_build_special(color, paint, glass, trim, chrome, interior, brake_mat)
+		return
 
 	var body_shape := CollisionShape3D.new()
 	var box := BoxShape3D.new()
@@ -276,11 +309,217 @@ func _build(color: Color, police: bool) -> void:
 		elif i == 1:
 			wheel_fr = wheel
 
+	_mark_paint(paint, color)
+	_add_horn()
+
+func _add_horn() -> void:
 	_horn = AudioStreamPlayer3D.new()
 	_horn.stream = _make_horn_stream()
 	_horn.unit_size = 6.0
 	_horn.max_distance = 90.0
 	add_child(_horn)
+
+## v3: marca las piezas con el material de pintura para que el taller
+## (V3Economy) pueda repintar sin tocar cristal/cromo/luces. También deja
+## el motor base en meta para aplicar mejoras sin acumular multiplicadores.
+func _mark_paint(paint: Material, color: Color) -> void:
+	set_meta("paint_color", color)
+	set_meta("base_engine", max_engine)
+	for child in get_children():
+		var mi := child as MeshInstance3D
+		if mi and mi.material_override == paint:
+			mi.set_meta("paint", true)
+
+## v3: ruedas para las variantes especiales. radius+rest se mantiene en
+## ~0.70 (como el coche: 0.36+0.30≈0.66) para no alterar la altura de
+## marcha aunque el tractor lleve ruedas traseras grandes.
+func _add_wheels_special(positions: Array, radii: Array, width: float,
+		trim: Material, chrome: Material) -> void:
+	for i in range(4):
+		var radius: float = radii[i]
+		var wheel := VehicleWheel3D.new()
+		wheel.position = positions[i]
+		wheel.wheel_radius = radius
+		wheel.wheel_rest_length = clampf(0.70 - radius, 0.06, 0.45)
+		wheel.suspension_travel = 0.28
+		wheel.suspension_stiffness = 14.0
+		wheel.suspension_max_force = 9000.0
+		wheel.damping_compression = 1.4
+		wheel.damping_relaxation = 1.8
+		wheel.wheel_friction_slip = 2.4
+		wheel.use_as_steering = i < 2
+		wheel.use_as_traction = i >= 2
+		add_child(wheel)
+		var tire := MeshInstance3D.new()
+		tire.mesh = _cyl_mesh(radius, width, 20)
+		tire.material_override = trim
+		tire.rotation.z = PI * 0.5
+		tire.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		wheel.add_child(tire)
+		var hub := MeshInstance3D.new()
+		hub.mesh = _cyl_mesh(radius * 0.55, width + 0.02, 12)
+		hub.material_override = chrome
+		hub.rotation.z = PI * 0.5
+		wheel.add_child(hub)
+		if i == 0:
+			wheel_fl = wheel
+		elif i == 1:
+			wheel_fr = wheel
+
+func _add_spots_special(x: float, y: float, z: float) -> void:
+	for sx in [-1.0, 1.0]:
+		var spot := SpotLight3D.new()
+		spot.position = Vector3(sx * x, y, z)
+		spot.rotation.x = -0.07
+		spot.spot_range = 34.0
+		spot.spot_angle = 33.0
+		spot.light_energy = 0.0
+		spot.light_color = Color(1.0, 0.94, 0.80)
+		spot.shadow_enabled = false
+		add_child(spot)
+		_spots.append(spot)
+
+## v3: quad / tractor / camión de bomberos. Frente = -Z, como el coche.
+## Colisión propia por variante (la caja fija 1.85x4.35 del coche haría
+## el quad invisible-gigante y el camión atravesable por detrás).
+func _build_special(color: Color, paint: Material, glass: Material,
+		trim: Material, chrome: Material, interior: Material,
+		brake_mat: Material) -> void:
+	var body_shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	match variant:
+		"quad":
+			box.size = Vector3(1.15, 0.65, 2.05)
+			body_shape.position.y = 0.62
+		"tractor":
+			box.size = Vector3(1.90, 1.15, 3.65)
+			body_shape.position.y = 1.00
+		_:
+			box.size = Vector3(2.20, 1.70, 5.65)
+			body_shape.position.y = 1.28
+	body_shape.shape = box
+	add_child(body_shape)
+
+	if variant == "quad":
+		_box(Vector3(0.95, 0.34, 1.85), paint, Vector3(0, 0.62, 0))
+		_box(Vector3(0.80, 0.30, 0.70), paint, Vector3(0, 0.80, -0.62),
+			Vector3(0.28, 0, 0))  # morro inclinado
+		_box(Vector3(0.62, 0.16, 0.95), interior, Vector3(0, 0.92, 0.38))  # sillín
+		_box(Vector3(0.85, 0.06, 0.55), trim, Vector3(0, 0.92, 0.92))  # parrilla trasera
+		_box(Vector3(0.70, 0.05, 0.40), trim, Vector3(0, 0.88, -0.92))  # parrilla delantera
+		for sx in [-1.0, 1.0]:
+			for wz in [-0.68, 0.68]:  # aletines sobre las ruedas
+				_box(Vector3(0.34, 0.09, 0.78), paint, Vector3(sx * 0.52, 0.72, wz))
+			_box(Vector3(0.30, 0.05, 0.70), trim, Vector3(sx * 0.48, 0.42, 0.05))  # estribo
+			_part(_cyl_mesh(0.075, 0.05), _headlight_mat,
+				Vector3(sx * 0.28, 0.82, -1.00), Vector3(PI * 0.5, 0, 0))
+			var tail := _box(Vector3(0.20, 0.09, 0.05), brake_mat,
+				Vector3(sx * 0.30, 0.74, 0.96))
+			brake_lights.append(tail)
+		# Manillar con puños y faro central.
+		_part(_cyl_mesh(0.035, 0.62, 8), chrome, Vector3(0, 1.12, -0.42),
+			Vector3(0, 0, PI * 0.5))
+		_part(_cyl_mesh(0.03, 0.42, 8), trim, Vector3(0, 0.98, -0.38),
+			Vector3(0.5, 0, 0))
+		_part(_cyl_mesh(0.04, 0.30, 10), chrome, Vector3(0.38, 0.55, 0.95),
+			Vector3(PI * 0.5, 0, 0))  # escape
+		_add_spots_special(0.28, 0.85, -1.02)
+		_add_wheels_special(
+			[Vector3(-0.52, 0.58, -0.68), Vector3(0.52, 0.58, -0.68),
+			Vector3(-0.52, 0.58, 0.68), Vector3(0.52, 0.58, 0.68)],
+			[0.30, 0.30, 0.32, 0.32], 0.26, trim, chrome)
+	elif variant == "tractor":
+		_box(Vector3(1.15, 0.85, 1.95), paint, Vector3(0, 1.12, -0.82))  # capó
+		_box(Vector3(1.20, 0.70, 0.14), trim, Vector3(0, 1.05, -1.82))  # calandra
+		_box(Vector3(0.90, 0.10, 1.80), paint, Vector3(0, 1.60, -0.82))
+		for sx in [-1.0, 1.0]:
+			_part(_cyl_mesh(0.11, 0.06), _headlight_mat,
+				Vector3(sx * 0.42, 1.32, -1.90), Vector3(PI * 0.5, 0, 0))
+			_box(Vector3(0.55, 0.08, 1.45), paint, Vector3(sx * 0.82, 1.42, 1.05))  # guardabarros
+			_box(Vector3(0.42, 0.06, 0.60), trim, Vector3(sx * 0.78, 0.55, 0.18))  # peldaño
+			var tail := _box(Vector3(0.22, 0.12, 0.06), brake_mat,
+				Vector3(sx * 0.62, 1.30, 1.86))
+			brake_lights.append(tail)
+		_part(_cyl_mesh(0.055, 1.05, 10), trim, Vector3(0.42, 2.05, -1.25))  # escape vertical
+		# Cabina acristalada trasera con pilares y techo.
+		_box(Vector3(1.55, 0.55, 1.55), paint, Vector3(0, 1.05, 1.02))
+		_box(Vector3(1.42, 1.05, 1.42), glass, Vector3(0, 1.95, 1.02))
+		for sx in [-1.0, 1.0]:
+			for pz in [0.36, 1.68]:
+				_box(Vector3(0.10, 1.15, 0.10), paint, Vector3(sx * 0.72, 1.95, pz))
+		_box(Vector3(1.66, 0.12, 1.66), paint, Vector3(0, 2.54, 1.02))
+		_box(Vector3(0.20, 0.16, 0.20),
+			_mat(Color(0.98, 0.62, 0.10), 0.35, 0.1, 1.2),
+			Vector3(0, 2.68, 1.02))  # rotativo ámbar
+		_box(Vector3(0.16, 0.10, 0.70), trim, Vector3(0, 0.62, 2.05))  # enganche
+		_add_spots_special(0.42, 1.35, -1.92)
+		_add_wheels_special(
+			[Vector3(-0.72, 0.58, -1.28), Vector3(0.72, 0.58, -1.28),
+			Vector3(-0.82, 0.58, 1.08), Vector3(0.82, 0.58, 1.08)],
+			[0.38, 0.38, 0.62, 0.62], 0.40, trim, chrome)
+	else:  # bomberos
+		var silver := _mat(Color(0.82, 0.84, 0.87), 0.35, 0.7)
+		var stripe := _mat(Color(0.98, 0.80, 0.15), 0.45, 0.2, 0.35)
+		# Cabina delantera.
+		_box(Vector3(2.15, 1.05, 1.85), paint, Vector3(0, 1.02, -1.85))
+		_box(Vector3(1.95, 0.95, 1.55), glass, Vector3(0, 1.98, -1.80))
+		for sx in [-1.0, 1.0]:
+			for pz in [-2.52, -1.08]:
+				_box(Vector3(0.12, 1.0, 0.12), paint, Vector3(sx * 1.0, 1.98, pz))
+		_box(Vector3(2.20, 0.14, 1.95), paint, Vector3(0, 2.52, -1.82))
+		_box(Vector3(2.18, 0.34, 0.20), trim, Vector3(0, 0.58, -2.82))
+		_box(Vector3(1.30, 0.42, 0.08), trim, Vector3(0, 1.02, -2.80))  # calandra
+		for sx in [-1.0, 1.0]:
+			_part(_cyl_mesh(0.13, 0.06), _headlight_mat,
+				Vector3(sx * 0.82, 1.05, -2.82), Vector3(PI * 0.5, 0, 0))
+			_box(Vector3(0.06, 0.26, 5.55), stripe, Vector3(sx * 1.11, 1.28, 0))
+			var label := Label3D.new()
+			label.text = "BOMBEROS"
+			label.font_size = 96
+			label.pixel_size = 0.005
+			label.modulate = Color.WHITE
+			label.outline_size = 10
+			label.outline_modulate = Color(0.45, 0.05, 0.05, 0.9)
+			label.position = Vector3(sx * 1.13, 2.05, 0.95)
+			label.rotation.y = sx * PI * 0.5
+			add_child(label)
+			# Persiana lateral del cofre trasero (líneas horizontales).
+			for i in range(4):
+				_box(Vector3(0.04, 0.07, 3.30), trim,
+					Vector3(sx * 1.10, 1.72 + float(i) * 0.30, 0.95))
+			var tail := _box(Vector3(0.34, 0.20, 0.06), brake_mat,
+				Vector3(sx * 0.85, 0.92, 2.80))
+			brake_lights.append(tail)
+		# Cofre trasero plateado con techo y escalera.
+		_box(Vector3(2.18, 1.85, 3.55), silver, Vector3(0, 1.72, 0.95))
+		_box(Vector3(2.20, 0.55, 3.55), paint, Vector3(0, 0.82, 0.95))
+		_box(Vector3(2.22, 0.12, 3.60), trim, Vector3(0, 2.70, 0.95))
+		for sx in [-1.0, 1.0]:
+			_box(Vector3(0.07, 0.07, 3.30), chrome, Vector3(sx * 0.34, 2.86, 0.95))
+		for i in range(9):
+			_box(Vector3(0.68, 0.05, 0.07), chrome,
+				Vector3(0, 2.86, -0.55 + float(i) * 0.38))
+		# Carrete de manguera trasero y sirenas (emisivas; el parpadeo lo
+		# hace V3Economy.update si siren_on, sin tocar _process de aquí).
+		_part(_cyl_mesh(0.52, 0.30, 20), _mat(Color(0.85, 0.72, 0.45), 0.85),
+			Vector3(0, 1.75, 2.78), Vector3(PI * 0.5, 0, 0))
+		_box(Vector3(1.30, 0.08, 0.40), trim, Vector3(0, 2.64, -1.82))
+		for i in range(2):
+			var beacon := _box(Vector3(0.46, 0.20, 0.36),
+				MaterialsFactory.solid(Color(0.9, 0.1, 0.1) if i == 0
+					else Color(0.1, 0.3, 0.95), 0.3, 0.2, 0.8),
+				Vector3(-0.34 if i == 0 else 0.34, 2.78, -1.82))
+			if i == 0:
+				beacon_r = beacon
+			else:
+				beacon_b = beacon
+		_add_spots_special(0.82, 1.08, -2.84)
+		_add_wheels_special(
+			[Vector3(-0.92, 0.58, -1.95), Vector3(0.92, 0.58, -1.95),
+			Vector3(-0.92, 0.58, 1.75), Vector3(0.92, 0.58, 1.75)],
+			[0.44, 0.44, 0.44, 0.44], 0.34, trim, chrome)
+	_mark_paint(paint, color)
+	_add_horn()
 
 func _cabin(paint: Material, glass: Material, interior: Material,
 		center_z: float, length: float) -> void:
@@ -373,6 +612,12 @@ func drive(delta: float, throttle: float, steer_input: float, handbrake: bool) -
 func stop() -> void:
 	engine_force = 0.0
 	brake = 16.0
+
+## Al bajar del coche / cambiar de modo táctil, que no quede gas fantasma.
+func clear_touch_input() -> void:
+	touch_throttle = 0.0
+	touch_steer = 0.0
+	touch_handbrake = false
 
 func _process(delta: float) -> void:
 	# Claxon y faros del ocupante (main ya muestra el toast de la H).
