@@ -10,7 +10,7 @@ las tres.
 
 ![Logo](assets/logo.svg)
 
-## Estado honesto: v3 (paquete completo + jugabilidad móvil)
+## Estado honesto: v3 + personajes Kenney CC0
 
 La v1 fue la base jugable; la **v2** fue el paquete de edificios, personajes
 y gameplay; la **v3** añade jugabilidad móvil completa, agua/barca, fiestas,
@@ -41,7 +41,7 @@ estilizado:
   huellas OSM; se indica aquí y en los créditos del juego.
 - Alcañiz (NE) y Andorra (NO) son distritos OSM reales pero a **distancia
   comprimida** (~3 km en vez de 15–18 km), unidos por carreteras de enlace.
-- Personajes low-poly articulados de primitivas con animación procedural,
+- Personajes **Kenney Mini Characters** (CC0) con animaciones del pack y accesorios procedurales de la plantilla (opción en Pausa → Personajes Kenney para volver a los cuerpos procedurales clásicos), perros **Kenney Cube Pets** (CC0),
   tráfico cinemático por la red real y peatones por rutas simples con esquiva.
 - **Novedades v2**: alturas de pueblo (2–3 plantas), tejados a dos aguas con
   alero, balcones/persianas/toldos/ropa tendida, rótulos de comercios, grafiti

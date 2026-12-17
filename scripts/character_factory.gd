@@ -1,6 +1,8 @@
 class_name CharacterFactory
 extends RefCounted
-## Personajes y perros low-poly articulados con primitivas (sin assets externos).
+## Personajes Kenney Mini Characters + Cube Pets (CC0, ver assets/kenney/*/LICENSE.txt)
+## con accesorios procedurales; fallback a cuerpos primitivos si falta el asset
+## o si use_kenney = false (opción en Pausa).
 ##
 ## Construcción:
 ##   build_person(shirt, pants, skin, hair, opts) -> Node3D
@@ -16,6 +18,14 @@ extends RefCounted
 
 static var _mat_cache: Dictionary = {}
 static var _mesh_cache: Dictionary = {}
+static var use_kenney := true
+static var _kenney_cache: Dictionary = {}
+const KENNEY_DIR := "res://assets/kenney/mini-characters/"
+const KENNEY_MODELS := ["character-male-a", "character-male-b", "character-male-c",
+	"character-male-d", "character-male-e", "character-male-f", "character-male-g",
+	"character-female-a", "character-female-b", "character-female-c",
+	"character-female-d", "character-female-e", "character-female-f",
+	"character-worker", "character-soldier"]
 
 # ------------------------------------------------------------------ utilidades
 
@@ -145,6 +155,14 @@ static func preset_opts(person_name: String) -> Dictionary:
 # ------------------------------------------------------------------ persona
 
 static func build_person(shirt: Color, pants: Color, skin: Color, hair: Color,
+		opts: Dictionary) -> Node3D:
+	if use_kenney and not opts.get("procedural", false):
+		var k := _build_kenney_person(shirt, pants, skin, hair, opts)
+		if k != null:
+			return k
+	return _build_person_procedural(shirt, pants, skin, hair, opts)
+
+static func _build_person_procedural(shirt: Color, pants: Color, skin: Color, hair: Color,
 		opts: Dictionary) -> Node3D:
 	var root := Node3D.new()
 	root.name = "Person"
@@ -420,6 +438,13 @@ static func build_person(shirt: Color, pants: Color, skin: Color, hair: Color,
 # ------------------------------------------------------------------ perro
 
 static func build_dog(color: Color, opts: Dictionary = {}) -> Node3D:
+	if use_kenney and not opts.get("procedural", false):
+		var k := _build_kenney_dog(color, opts)
+		if k != null:
+			return k
+	return _build_dog_procedural(color, opts)
+
+static func _build_dog_procedural(color: Color, opts: Dictionary = {}) -> Node3D:
 	var root := Node3D.new()
 	root.name = "Dog"
 	var scale_f: float = opts.get("scale", 1.0)
@@ -498,7 +523,9 @@ static func set_gesture(root: Node3D, gesture: String, duration: float = 1.6) ->
 static func animate(root: Node3D, speed: float, delta: float, state: String = "") -> void:
 	if root == null:
 		return
-	if String(root.get_meta("kind", "person")) == "dog":
+	if root.has_meta("kenney_anim"):
+		_animate_kenney(root, speed, delta, state)
+	elif String(root.get_meta("kind", "person")) == "dog":
 		_animate_dog(root, speed, delta, state)
 	else:
 		_animate_person(root, speed, delta, state)
@@ -738,3 +765,312 @@ static func _animate_dog(root: Node3D, speed: float, delta: float, state: String
 			root.set_meta("gesture_t", gt)
 			if gesture == "wave" and tail:  # en el perro, "saludar" = cola a tope
 				tail.rotation.z = sin(t * 18.0) * 0.65
+
+# ------------------------------------------------------------------ Kenney CC0
+# Mini Characters / Cube Pets de Kenney (CC0). Modelos recortados a los clips
+# usados (idle/walk/sprint/jump/fall/sit/drive/ataque/gestos) para web.
+
+static func _kenney_scene(path: String) -> PackedScene:
+	if _kenney_cache.has(path):
+		return _kenney_cache[path]
+	var scene: PackedScene = null
+	if ResourceLoader.exists(path):
+		scene = load(path) as PackedScene
+	_kenney_cache[path] = scene
+	return scene
+
+static func _kenney_model_name(shirt: Color, opts: Dictionary) -> String:
+	if opts.has("kenney_model"):
+		return String(opts["kenney_model"])
+	var n := String(opts.get("name_label", "")).to_lower()
+	if n.contains("mohamed") or n.contains("yusuf"):
+		return "character-male-a"
+	if n.contains("manolito"):
+		return "character-male-d"  # traje y corbata
+	if n.contains("cristalero"):
+		return "character-male-e"  # gafas
+	if n.contains("síndrome") or n.contains("sindrome") or n.contains("karim"):
+		return "character-male-b"
+	if n.contains("juanito"):
+		return "character-male-f"
+	if n.contains("emre"):
+		return "character-male-f"
+	if n.contains("minero") or n.contains("guía") or n.contains("guia") \
+			or opts.get("hi_vis", false):
+		return "character-worker"
+	if n.contains("guardia") or n.contains("polic") or opts.get("badge", false):
+		return "character-male-c"  # gorra de policía
+	if opts.get("skirt", false) or opts.get("dress", false) \
+			or String(opts.get("hair_style", "")) in ["long", "bun", "ponytail"]:
+		var females := ["character-female-a", "character-female-b", "character-female-c",
+			"character-female-d", "character-female-e", "character-female-f"]
+		return females[abs(hash(shirt.to_html())) % females.size()]
+	if opts.get("backpack", false):
+		return "character-male-f"  # jugador
+	var pool := ["character-male-a", "character-male-b", "character-male-e",
+		"character-male-f", "character-male-g", "character-female-a",
+		"character-female-b", "character-female-c", "character-female-d",
+		"character-female-e", "character-female-f", "character-worker"]
+	return pool[abs(hash(shirt.to_html() + str(opts.get("seed", "")))) % pool.size()]
+
+static func _build_kenney_person(shirt: Color, pants: Color, skin: Color,
+		hair: Color, opts: Dictionary) -> Node3D:
+	var model_name := _kenney_model_name(shirt, opts)
+	var scene := _kenney_scene(KENNEY_DIR + model_name + ".glb")
+	if scene == null:
+		return null
+	var root := Node3D.new()
+	root.name = "Person"
+	var child: bool = opts.get("child", false)
+	var scale_f: float = opts.get("scale", 0.62 if child else 1.0)
+	root.scale = Vector3.ONE * scale_f
+	root.set_meta("kind", "person")
+	root.set_meta("anim_phase", randf() * TAU)
+	root.set_meta("anim_seed", randf() * 100.0)
+	root.set_meta("gesture", "")
+	root.set_meta("gesture_t", 0.0)
+	root.set_meta("gesture_dur", 1.0)
+	root.set_meta("sit_blend", 0.0)
+	root.set_meta("kenney_model", model_name)
+	root.set_meta("drive_pose", bool(opts.get("drive_pose", false)))
+	_blob_shadow(root, 0.44)
+	var body := _pivot(root, Vector3.ZERO, "Body")
+	var model := scene.instantiate() as Node3D
+	model.name = "KenneyModel"
+	model.scale = Vector3.ONE * 2.55  # ~1,71 m, acorde a puertas/coches
+	model.rotation.y = PI  # Kenney mira a +Z; el juego usa -Z
+	body.add_child(model)
+	# Recoloreado suave por tinte de material (la paleta Kenney se mantiene).
+	var tint_strength: float = opts.get("kenney_tint", 0.30 if opts.has("name_label") else 0.16)
+	for node in model.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		mi.visibility_range_end = 220.0
+		for surf in range(mi.mesh.get_surface_count()):
+			var mat := mi.get_surface_override_material(surf)
+			if mat == null:
+				mat = mi.mesh.surface_get_material(surf)
+			if mat is StandardMaterial3D:
+				var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
+				dup.albedo_color = Color.WHITE.lerp(shirt, tint_strength)
+				mi.set_surface_override_material(surf, dup)
+	var anim := model.find_child("AnimationPlayer", true, false) as AnimationPlayer
+	if anim == null:
+		root.free()
+		return null
+	for clip in anim.get_animation_list():
+		var a := anim.get_animation(clip)
+		if a and clip in ["idle", "walk", "sprint", "drive", "sit"]:
+			a.loop_mode = Animation.LOOP_LINEAR
+	root.set_meta("kenney_anim", anim)
+	root.set_meta("kenney_clip", "")
+	_kenney_accessories(body, shirt, pants, skin, hair, opts)
+	if opts.has("name_label") and String(opts["name_label"]) != "":
+		_label(root, String(opts["name_label"]), 2.05)
+	return root
+
+## Accesorios procedurales sobre el modelo Kenney (proporciones mini:
+## cabeza grande centrada en y≈1,32, frente hacia -Z).
+static func _kenney_accessories(body: Node3D, shirt: Color, pants: Color,
+		skin: Color, hair: Color, opts: Dictionary) -> void:
+	var torso := _pivot(body, Vector3(0, 0.98, 0), "Torso")
+	var white := _mat(Color(0.96, 0.96, 0.94), 0.8)
+	var dark := _mat(Color(0.12, 0.11, 0.13), 0.5)
+	var hair_mat := _mat(opts.get("hair_color", hair), 0.95)
+	if opts.get("cape", false):
+		var cape := _pivot(torso, Vector3(0, 0.10, 0.34), "Cape")
+		var cape_mat := _mat(opts.get("cape_color", Color(0.78, 0.10, 0.14)), 0.85)
+		_part(cape, _box(Vector3(0.85, 1.15, 0.05)), cape_mat, Vector3(0, -0.55, 0.04))
+		_part(cape, _box(Vector3(0.85, 0.10, 0.055)), _mat(Color(0.95, 0.75, 0.15), 0.7),
+			Vector3(0, -1.10, 0.04))
+	if opts.get("emblem", false):
+		_part(body, _sphere(0.17), _mat(Color(0.98, 0.62, 0.30), 0.5, 0.0, 0.25),
+			Vector3(0, 0.92, -0.34), "Emblem", Vector3(1, 1.05, 0.45))
+		_part(body, _sphere(0.08), _mat(Color(0.30, 0.65, 0.30), 0.7),
+			Vector3(0.08, 1.10, -0.35), "", Vector3(1.4, 0.45, 0.3), Vector3(0, 0, -0.5))
+	if opts.get("lab_coat", false) or opts.get("coat", false):
+		var coat_mat := _mat(Color(0.94, 0.95, 0.96), 0.85)
+		_part(body, _box(Vector3(0.78, 0.95, 0.06)), coat_mat, Vector3(0, 0.62, 0.30))
+		for side in [-1.0, 1.0]:
+			_part(body, _box(Vector3(0.26, 0.92, 0.05)), coat_mat,
+				Vector3(side * 0.27, 0.64, -0.30), "", Vector3.ONE, Vector3(0, side * -0.15, 0))
+	if opts.get("hi_vis", false):
+		_part(body, _box(Vector3(0.72, 0.52, 0.58)), _mat(Color(0.95, 0.80, 0.10), 0.7, 0.0, 0.22),
+			Vector3(0, 0.82, 0))
+		for y in [0.68, 0.96]:
+			_part(body, _box(Vector3(0.74, 0.07, 0.60)), _mat(Color(0.85, 0.88, 0.90), 0.35, 0.5, 0.35),
+				Vector3(0, y, 0))
+	if opts.get("apron", false):
+		_part(body, _box(Vector3(0.58, 0.80, 0.04)), _mat(Color(0.92, 0.90, 0.85), 0.9),
+			Vector3(0, 0.62, -0.32))
+	if opts.get("tie", false):
+		var tie_mat := _mat(opts.get("tie_color", Color(0.65, 0.12, 0.18)), 0.7)
+		_part(body, _box(Vector3(0.13, 0.52, 0.04)), tie_mat, Vector3(0, 0.86, -0.33))
+	if opts.get("badge", false):
+		_part(body, _sphere(0.07), _mat(Color(0.92, 0.75, 0.25), 0.3, 0.8, 0.2),
+			Vector3(-0.22, 0.98, -0.32), "", Vector3(1, 1.2, 0.4))
+	if opts.get("belt", false):
+		_part(body, _cyl(0.40, 0.42, 0.12, 18),
+			_mat(opts.get("belt_color", Color(0.95, 0.75, 0.15)), 0.6),
+			Vector3(0, 0.58, 0), "", Vector3(1.05, 1, 0.82))
+	if opts.get("backpack", false):
+		_part(body, _box(Vector3(0.52, 0.68, 0.26)),
+			_mat(opts.get("backpack_color", Color(0.85, 0.45, 0.15)), 0.85),
+			Vector3(0, 0.88, 0.38))
+	if opts.get("clipboard", false):
+		var board := _pivot(body, Vector3(-0.58, 0.78, -0.18), "Clipboard")
+		board.rotation = Vector3(-0.4, 0.3, 0)
+		_part(board, _box(Vector3(0.38, 0.50, 0.03)), _mat(Color(0.55, 0.38, 0.22), 0.8), Vector3.ZERO)
+		_part(board, _box(Vector3(0.32, 0.43, 0.015)), white, Vector3(0, 0, -0.025))
+	if opts.get("cane", false):
+		_part(body, _cyl(0.025, 0.03, 1.0, 8), _mat(Color(0.45, 0.30, 0.18), 0.8),
+			Vector3(0.58, 0.50, -0.10))
+	if opts.get("pumpkin", false):
+		_part(body, _sphere(0.20), _mat(Color(0.92, 0.48, 0.10), 0.7),
+			Vector3(0.55, 0.95, -0.25), "Pumpkin", Vector3(1, 0.85, 1))
+		_part(body, _cyl(0.03, 0.04, 0.10, 6), _mat(Color(0.30, 0.50, 0.20), 0.9),
+			Vector3(0.55, 1.14, -0.25))
+	# Cabeza: pelo rizado/barba/gafas/dientes/antifaz/gorra.
+	if String(opts.get("hair_style", "")) == "curly":
+		for i in range(9):
+			var a := float(i) / 9.0 * TAU
+			_part(body, _sphere(0.16), hair_mat,
+				Vector3(cos(a) * 0.34, 1.62 + 0.05 * sin(a * 3.0), sin(a) * 0.34))
+		_part(body, _sphere(0.28), hair_mat, Vector3(0, 1.72, 0.04))
+	if opts.get("beard", false):
+		_part(body, _sphere(0.34), hair_mat, Vector3(0, 1.08, -0.22), "",
+			Vector3(1.05, 0.85, 0.85))
+	if opts.get("teeth", false):
+		_part(body, _box(Vector3(0.26, 0.16, 0.04)), white, Vector3(0, 1.10, -0.48))
+		_part(body, _box(Vector3(0.025, 0.16, 0.045)), _mat(Color(0.75, 0.72, 0.65), 0.8),
+			Vector3(0, 1.10, -0.48))
+	if opts.get("glasses", false):
+		var lens := _mat(Color(0.55, 0.75, 0.85, 0.45), 0.1, 0.6)
+		for side in [-1.0, 1.0]:
+			_part(body, _box(Vector3(0.26, 0.22, 0.02)), lens, Vector3(side * 0.20, 1.36, -0.50))
+			_part(body, _box(Vector3(0.28, 0.035, 0.025)), dark, Vector3(side * 0.20, 1.48, -0.50))
+			_part(body, _box(Vector3(0.28, 0.035, 0.025)), dark, Vector3(side * 0.20, 1.24, -0.50))
+		_part(body, _box(Vector3(0.12, 0.035, 0.025)), dark, Vector3(0, 1.44, -0.50))
+	if opts.get("safety_glasses", false):
+		_part(body, _box(Vector3(0.72, 0.24, 0.03)), _mat(Color(0.65, 0.90, 0.95, 0.40), 0.08, 0.4),
+			Vector3(0, 1.36, -0.50))
+		_part(body, _box(Vector3(0.74, 0.05, 0.04)), _mat(Color(0.15, 0.65, 0.60), 0.6),
+			Vector3(0, 1.50, -0.49))
+	if opts.get("mask", false):
+		_part(body, _sphere(0.50), _mat(opts.get("mask_color", Color(0.78, 0.12, 0.16)), 0.7),
+			Vector3(0, 1.38, -0.16), "Mask", Vector3(1.02, 0.42, 0.82))
+		for side in [-1.0, 1.0]:
+			_part(body, _sphere(0.07), white, Vector3(side * 0.19, 1.38, -0.52), "",
+				Vector3(1.2, 0.8, 0.4))
+	if opts.get("hat", false):
+		var hat_mat := _mat(opts.get("cap_color", Color(0.80, 0.14, 0.14)), 0.8)
+		if String(opts.get("hat_style", "cap")) == "helmet":
+			_part(body, _sphere(0.54), hat_mat, Vector3(0, 1.66, 0), "", Vector3(1, 0.62, 1))
+			_part(body, _cyl(0.62, 0.62, 0.05, 20), hat_mat, Vector3(0, 1.62, 0))
+		elif String(opts.get("hat_style", "cap")) == "beanie":
+			_part(body, _sphere(0.52), hat_mat, Vector3(0, 1.64, 0.02), "", Vector3(1, 0.68, 1))
+			_part(body, _sphere(0.11), white, Vector3(0, 1.98, 0.02))
+		else:
+			_part(body, _sphere(0.52), hat_mat, Vector3(0, 1.66, 0.02), "", Vector3(1, 0.55, 1))
+			_part(body, _box(Vector3(0.55, 0.05, 0.45)), hat_mat, Vector3(0, 1.62, -0.62))
+
+static func _build_kenney_dog(color: Color, opts: Dictionary) -> Node3D:
+	var scene := _kenney_scene("res://assets/kenney/cube-pets/animal-dog.glb")
+	if scene == null:
+		return null
+	var root := Node3D.new()
+	root.name = "Dog"
+	root.scale = Vector3.ONE * float(opts.get("scale", 0.62))
+	root.set_meta("kind", "dog")
+	root.set_meta("anim_phase", randf() * TAU)
+	root.set_meta("anim_seed", randf() * 100.0)
+	root.set_meta("gesture", "")
+	root.set_meta("gesture_t", 0.0)
+	root.set_meta("gesture_dur", 1.0)
+	root.set_meta("sit_blend", 0.0)
+	root.set_meta("kenney_model", "animal-dog")
+	_blob_shadow(root, 0.55)
+	var body := _pivot(root, Vector3.ZERO, "Body")
+	var model := scene.instantiate() as Node3D
+	model.name = "KenneyModel"
+	model.rotation.y = PI
+	body.add_child(model)
+	for node in model.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		mi.visibility_range_end = 160.0
+		for surf in range(mi.mesh.get_surface_count()):
+			var mat := mi.get_surface_override_material(surf)
+			if mat == null:
+				mat = mi.mesh.surface_get_material(surf)
+			if mat is StandardMaterial3D:
+				var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
+				dup.albedo_color = Color.WHITE.lerp(color, 0.35)
+				mi.set_surface_override_material(surf, dup)
+	var anim := model.find_child("AnimationPlayer", true, false) as AnimationPlayer
+	if anim == null:
+		root.free()
+		return null
+	for clip in anim.get_animation_list():
+		var a := anim.get_animation(clip)
+		if a and clip in ["idle", "walk", "run"]:
+			a.loop_mode = Animation.LOOP_LINEAR
+	root.set_meta("kenney_anim", anim)
+	root.set_meta("kenney_clip", "")
+	if opts.has("name_label") and String(opts["name_label"]) != "":
+		_label(root, String(opts["name_label"]), 1.45)
+	return root
+
+static func _animate_kenney(root: Node3D, speed: float, delta: float, state: String) -> void:
+	var anim := root.get_meta("kenney_anim") as AnimationPlayer
+	if anim == null or not is_instance_valid(anim):
+		return
+	var is_dog := String(root.get_meta("kind", "person")) == "dog"
+	# Gesto temporal -> clip Kenney equivalente.
+	var gesture: String = root.get_meta("gesture", "")
+	var clip := ""
+	var speed_scale := 1.0
+	if gesture != "":
+		var gt: float = root.get_meta("gesture_t", 0.0) + delta
+		var gd: float = root.get_meta("gesture_dur", 1.0)
+		if gt >= gd:
+			root.set_meta("gesture", "")
+			gesture = ""
+		else:
+			root.set_meta("gesture_t", gt)
+			clip = {"wave": "interact-right", "point": "interact-right",
+				"punch": "attack-melee-right", "clap": "emote-yes",
+				"hero": "idle", "shrug": "emote-yes", "bow": "pick-up"}.get(gesture, "idle")
+			if is_dog:
+				clip = "gesture-positive"
+	if clip == "":
+		if is_dog:
+			clip = "idle" if state == "sit" or speed < 0.25 else ("run" if speed > 3.2 else "walk")
+			speed_scale = clampf(speed / 1.7, 0.7, 1.8) if speed >= 0.25 else 1.0
+		elif state == "sit":
+			clip = "drive" if root.get_meta("drive_pose", false) else "sit"
+		elif state in ["jump", "fall", "swim"]:
+			clip = state if state != "swim" else "fall"
+		elif state == "hero":
+			clip = "idle"
+		elif speed > 3.4:
+			clip = "sprint"
+			speed_scale = clampf(speed / 7.0, 0.8, 1.35)
+		elif speed > 0.25:
+			clip = "walk"
+			speed_scale = clampf(speed / 2.2, 0.65, 1.9)
+		else:
+			clip = "idle"
+	if not anim.has_animation(clip):
+		clip = "idle"
+	if String(root.get_meta("kenney_clip", "")) != clip or not anim.is_playing():
+		anim.play(clip, 0.18)
+		root.set_meta("kenney_clip", clip)
+	anim.speed_scale = speed_scale
+	# Capa de Don Juanito ondeando sobre el modelo.
+	var cape := _node(root, "Body/Torso/Cape")
+	if cape:
+		var t := Time.get_ticks_msec() * 0.001 + float(root.get_meta("anim_seed", 0.0))
+		cape.rotation.x = -0.10 - clampf(speed * 0.055, 0.0, 0.55) \
+			+ sin(t * 3.4) * (0.05 + 0.03 * clampf(speed, 0.0, 3.0))
+		cape.rotation.z = sin(t * 2.3) * 0.06

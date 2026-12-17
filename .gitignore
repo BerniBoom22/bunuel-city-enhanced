@@ -1,2 +1,6 @@
 .godot/
 build/
+
+# Binarios Kenney: en el repo van como .b64 y CI los decodifica
+assets/kenney/**/*.glb
+assets/kenney/**/*.png

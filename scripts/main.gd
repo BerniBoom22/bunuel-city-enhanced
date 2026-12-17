@@ -159,6 +159,9 @@ var _movil_armed := false
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	rng.seed = 44570
+	var early_cfg := ConfigFile.new()
+	if early_cfg.load("user://bunuel_city_enhanced.cfg") == OK:
+		CharacterFactory.use_kenney = bool(early_cfg.get_value("game", "kenney_characters", true))
 	_setup_environment()
 	world = WorldBuilder.new()
 	world.name = "World"
@@ -392,7 +395,8 @@ func _spawn_named_npcs(forklifts: Array) -> void:
 			Color(0.72, 0.50, 0.34) if is_gitano else Color(0.87, 0.65, 0.49),
 			Color(0.10, 0.08, 0.06),
 			{"hat": true, "cap_color": Color(0.95, 0.48, 0.10) if is_gitano else Color(0.20, 0.35, 0.65),
-				"hi_vis": true})
+				"hi_vis": true, "drive_pose": true, "pumpkin": is_gitano,
+				"kenney_model": "character-worker"})
 		person.position = Vector3(0, 0.72, 0.45)
 		person.rotation.y = PI
 		person.scale = Vector3(0.92, 0.92, 0.92)
@@ -619,7 +623,7 @@ func _build_pause() -> void:
 	for entry in [["▶ Continuar", "resume"], ["🎮 Cómo jugar", "controls"], ["🌍 Mundo", "world"],
 			["📜 Misiones y ojos", "missions"], ["🎨 Calidad gráfica", "quality"],
 			["🥁 Fiestas del pueblo", "fiestas"], ["🌦️ Clima y estaciones", "clima"],
-			["💶 Economía y negocios", "economia"], ["📱 Controles móviles", "movil"],
+			["💶 Economía y negocios", "economia"], ["📱 Controles móviles", "movil"], ["🧍 Personajes Kenney", "personajes"],
 			["🔊 Sonido", "sound"], ["© Créditos OSM", "credits"], ["↺ Reiniciar historia", "restart"]]:
 		var b := _make_button(entry[0], menu)
 		var section: String = entry[1]
@@ -1600,12 +1604,16 @@ func _pause_section(section: String) -> void:
 				_touch_settings_dialog()
 			else:
 				_movil_armed = true
+		"personajes":
+			CharacterFactory.use_kenney = not CharacterFactory.use_kenney
+			pause_content.text = "[b]Personajes[/b]\n\nModelos: [b]%s[/b]\n\nKenney Mini Characters y Cube Pets (CC0) con accesorios de la plantilla, o los cuerpos procedurales clásicos. El cambio se aplica al reiniciar el juego." % ("Kenney Mini (CC0)" if CharacterFactory.use_kenney else "procedurales clásicos")
+			_save_game()
 		"sound":
 			music_on = not music_on
 			pause_content.text = "[b]Sonido[/b]\n\nMúsica procedural de guitarra: [b]%s[/b]\n\nVuelve a pulsar esta sección o la tecla N para cambiarla." % ("activada" if music_on else "silenciada")
 			_apply_music()
 		"credits":
-			pause_content.text = "[b]Créditos y licencias[/b]\n\nCartografía: © OpenStreetMap contributors, licencia ODbL 1.0 (openstreetmap.org/copyright). Datos descargados de Overpass API y de la API de OpenStreetMap el 2026-12-16 y guardados en data/.\n\nMotor: Godot 4 (MIT). Juego original sin assets de terceros: modelos, materiales, música y logo generados por código.\n\nPersonajes y lugares de ficción conviven con la cartografía real; la casa del jugador es anónima."
+			pause_content.text = "[b]Créditos y licencias[/b]\n\nCartografía: © OpenStreetMap contributors, licencia ODbL 1.0 (openstreetmap.org/copyright). Datos descargados de Overpass API y de la API de OpenStreetMap el 2026-12-16 y guardados en data/.\n\nMotor: Godot 4 (MIT). Personajes: Kenney Mini Characters y Cube Pets de Kenney (kenney.nl), licencia CC0, con accesorios procedurales propios. Resto de modelos, materiales, música y logo generados por código.\n\nPersonajes y lugares de ficción conviven con la cartografía real; la casa del jugador es anónima."
 		"restart":
 			mission_index = 0
 			money = 120
@@ -1704,6 +1712,7 @@ func _save_game() -> void:
 	cfg.set_value("game", "eyes_taken", eyes_taken)
 	cfg.set_value("game", "mohamed_done", mohamed_done)
 	cfg.set_value("game", "quality", quality)
+	cfg.set_value("game", "kenney_characters", CharacterFactory.use_kenney)
 	cfg.set_value("game", "music_on", music_on)
 	cfg.set_value("game", "player_pos", player.global_position if player else PLAZA_ESPANA)
 	cfg.set_value("game", "photos_done", photos_done)
@@ -2168,6 +2177,24 @@ func _run_smoke_test() -> void:
 		" interiors=", interiors.size(), " interactables=", interactables.size())
 	check.call("world", int(stats.get("buildings", 0)) > 2000 and eyes_total == 33)
 	check.call("interiors_built", interiors.size() >= 9)
+	# Kenney CC0: jugador y emblemáticos con modelo y clips mapeados.
+	var kenney_ok: bool = player.body_root.has_meta("kenney_anim")
+	var kenney_named := 0
+	for npc in npcs:
+		if npc.display_name != "" and npc.body_root.has_meta("kenney_anim"):
+			kenney_named += 1
+	var player_anim := player.body_root.get_meta("kenney_anim") as AnimationPlayer
+	for clip_name in ["idle", "walk", "sprint", "jump", "fall", "sit", "drive", "attack-melee-right"]:
+		kenney_ok = kenney_ok and player_anim != null and player_anim.has_animation(clip_name)
+	CharacterFactory.animate(player.body_root, 6.0, 0.016, "")
+	kenney_ok = kenney_ok and String(player.body_root.get_meta("kenney_clip", "")) == "sprint"
+	CharacterFactory.animate(player.body_root, 0.0, 0.016, "sit")
+	kenney_ok = kenney_ok and String(player.body_root.get_meta("kenney_clip", "")) == "sit"
+	CharacterFactory.set_gesture(player.body_root, "punch", 0.45)
+	CharacterFactory.animate(player.body_root, 0.0, 0.016, "idle")
+	kenney_ok = kenney_ok and String(player.body_root.get_meta("kenney_clip", "")) == "attack-melee-right"
+	check.call("kenney_player_and_named", kenney_ok and kenney_named >= 8)
+	check.call("kenney_dogs", dogs.size() >= 2 and (dogs[0]["root"] as Node3D).has_meta("kenney_anim"))
 	# Banner de permisos: sin permiso la TORBA no paga; con permiso sí.
 	permissions.clear()
 	cooldowns.clear()

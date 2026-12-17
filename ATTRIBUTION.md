@@ -16,8 +16,16 @@ pantalla inicial y en la pausa del juego.
 ## Motor y assets
 
 - Motor: [Godot Engine](https://godotengine.org) 4.8 (licencia MIT).
-- Modelos, materiales, texturas, música y logo: originales, generados por
-  código dentro de este proyecto. Sin assets de terceros.
+- Personajes: **Mini Characters** y **Cube Pets** de [Kenney](https://kenney.nl)
+  (https://kenney.nl/assets/mini-characters y https://kenney.nl/assets/cube-pets),
+  licencia **Creative Commons Zero (CC0)**. Descargados de la web oficial de
+  Kenney el 2026-12-17 por la vía gratuita sin donación; licencia incluida en
+  `assets/kenney/mini-characters/LICENSE.txt` y
+  `assets/kenney/cube-pets/LICENSE.txt`. Los GLB se recortaron a las
+  animaciones usadas en el juego para reducir el peso web. Crédito a Kenney
+  aunque CC0 no lo exige.
+- Resto de modelos, materiales, texturas, música y logo: originales,
+  generados por código dentro de este proyecto.
 - Juego original sin IP ni assets de ninguna saga comercial. Los personajes y
   locales de ficción (La Calandina y su plantilla, los kebabs, etc.) conviven
   con la cartografía real; la casa del jugador es anónima.
