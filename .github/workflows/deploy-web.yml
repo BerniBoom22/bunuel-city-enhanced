@@ -24,6 +24,12 @@ jobs:
       - name: Descargar el proyecto
         uses: actions/checkout@v4
 
+      - name: Decodificar assets binarios Kenney
+        run: |
+          set -e
+          for f in $(find assets -name '*.b64'); do base64 -d "$f" > "${f%.b64}"; done
+          ls -lh assets/kenney/mini-characters/*.glb | head
+
       - name: Instalar Godot 4.8 y plantillas de exportación
         run: |
           set -e
