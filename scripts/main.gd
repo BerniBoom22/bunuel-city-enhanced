@@ -237,7 +237,13 @@ func _setup_environment() -> void:
 	sun = DirectionalLight3D.new()
 	sun.name = "Sun"
 	sun.shadow_enabled = true
+	sun.shadow_bias = 0.06
+	sun.shadow_normal_bias = 2.0
 	sun.directional_shadow_max_distance = 420.0
+	sun.directional_shadow_split_1 = 0.06
+	sun.directional_shadow_split_2 = 0.18
+	sun.directional_shadow_split_3 = 0.45
+	sun.directional_shadow_blend_splits = true
 	sun.light_energy = 1.25
 	add_child(sun)
 	env = WorldEnvironment.new()
@@ -253,15 +259,15 @@ func _setup_environment() -> void:
 	environment.background_mode = Environment.BG_SKY
 	environment.sky = sky
 	environment.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	environment.ambient_light_energy = 0.75
+	environment.ambient_light_energy = 0.62
 	environment.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	environment.tonemap_mode = Environment.TONE_MAPPER_ACES
-	environment.tonemap_exposure = 1.05
+	environment.tonemap_exposure = 1.0
 	environment.fog_enabled = true
 	environment.fog_light_color = Color(0.78, 0.83, 0.88)
 	environment.fog_density = 0.00045
 	environment.glow_enabled = true
-	environment.glow_intensity = 0.35
+	environment.glow_intensity = 0.25
 	environment.ssao_enabled = true
 	environment.ssil_enabled = false
 	environment.ssr_enabled = false
@@ -485,7 +491,7 @@ func _spawn_traffic() -> void:
 		var start: Vector2 = pts[0]
 		v.global_position = Vector3(start.x, 0.38, start.y)
 		var driver := CharacterFactory.build_person(colors[i % colors.size()].darkened(0.25),
-			Color(0.25, 0.25, 0.30), Color(0.85, 0.63, 0.47), Color(0.15, 0.11, 0.08), {})
+			Color(0.25, 0.25, 0.30), Color(0.85, 0.63, 0.47), Color(0.15, 0.11, 0.08), {"drive_pose": true})
 		driver.position = Vector3(-0.38, 0.55, 0.15)
 		driver.scale = Vector3(0.92, 0.80, 0.92)
 		v.add_child(driver)
@@ -733,8 +739,8 @@ func _build_touch() -> void:
 		objective_visible = not objective_visible
 		_update_hud())
 	touch.camera_pressed.connect(func() -> void:
-		player.spring.spring_length = 4.5 if player.spring.spring_length > 8.0 else 10.5
-		_toast("📷 Cámara: " + ("cerca" if player.spring.spring_length < 8.0 else "lejos")))
+		player.spring.spring_length = 4.5 if player.camera_zoom_target() > 8.0 else 10.5
+		_toast("📷 Cámara: " + ("cerca" if player.camera_zoom_target() < 8.0 else "lejos")))
 	touch.honk_pressed.connect(func() -> void: _honk())
 	touch.siren_pressed.connect(func() -> void:
 		if current_vehicle and current_vehicle.is_police:
@@ -748,6 +754,7 @@ func _build_touch() -> void:
 		_camera_free_timer = 2.5
 		player.camera_drag(relative))
 	touch.camera_zoom.connect(func(factor: float) -> void: player.camera_zoom_by(factor))
+	player.camera_orbited.connect(func() -> void: _camera_free_timer = 2.5)
 	fps_label = Label.new()
 	fps_label.position = Vector2(18, 92)
 	fps_label.add_theme_font_size_override("font_size", 20)
@@ -1288,7 +1295,7 @@ func _photo_action(id_value: String) -> void:
 		_toast("📸 Esa foto ya está en tu álbum.")
 		return
 	photos_done[id_value] = true
-	_reward(25, "📸 Foto del mirador guardada (%d/3)" % photos_done.size())
+	_reward(25, "📸 Foto guardada (%d en el álbum)" % photos_done.size())
 
 func _start_race() -> void:
 	if race_active or ring_points.is_empty():
@@ -1461,7 +1468,16 @@ func _enter_boat() -> void:
 func _exit_boat() -> void:
 	boat_mode = false
 	v3_world.set_boat_occupied(false)
-	player.global_position = v3_world.boat_pos + Vector3(2.2, 1.2, 0)
+	var exit_side := Vector3(2.2, 1.2, 0)
+	if v3_world.boat:
+		var side := v3_world.boat.global_transform.basis.x
+		side.y = 0
+		var dock_dir: Vector3 = Vector3(650, 0, 1150) - v3_world.boat_pos
+		if side.normalized().dot(dock_dir.normalized()) < 0.0:
+			side = -side
+		exit_side = side.normalized() * 2.2 + Vector3(0, 1.2, 0)
+	player.global_position = v3_world.boat_pos + exit_side
+	player.snap_camera()
 	player.velocity = Vector3.ZERO
 	player.set_collision_enabled(true)
 	player.set_physics_process(true)
@@ -1487,6 +1503,9 @@ func _punch() -> void:
 
 func _teleport(pos: Vector3) -> void:
 	_toggle_map(false)
+	if race_active:
+		race_active = false
+		_toast("🏁 Carrera cancelada por teletransporte")
 	if boat_mode:
 		_exit_boat()
 	if current_vehicle:
@@ -1496,6 +1515,7 @@ func _teleport(pos: Vector3) -> void:
 	else:
 		player.global_position = pos
 		player.velocity = Vector3.ZERO
+	player.snap_camera()
 	_toast("📍 Teletransporte por etiqueta")
 
 func _toggle_map(open: bool) -> void:
@@ -1654,7 +1674,13 @@ func _touch_settings_dialog() -> void:
 			"sí" if s["left_handed"] else "no", float(s["sensitivity"]), float(s["button_scale"]),
 			"sí" if s["tilt_steering"] else "no", "sí" if s["force"] else "no",
 			"sí" if fps_visible else "no"],
-		[["↔️ Zurdo sí/no", func() -> void:
+		[["🧘 Reducir movimiento sí/no", func() -> void:
+			touch.apply_settings({"reduce_motion": not bool(touch.get_settings().get("reduce_motion", false))})
+			_save_game(); _touch_settings_dialog()],
+		["📳 Vibración sí/no", func() -> void:
+			touch.apply_settings({"haptics": not bool(touch.get_settings().get("haptics", true))})
+			_save_game(); _touch_settings_dialog()],
+		["↔️ Zurdo sí/no", func() -> void:
 			touch.apply_settings({"left_handed": not bool(touch.get_settings()["left_handed"])})
 			_save_game(); _touch_settings_dialog()],
 		["🎚️ Sensibilidad +", func() -> void:
@@ -1698,11 +1724,17 @@ func _apply_quality(level: int, announce: bool = true) -> void:
 		player.camera.far = [1400.0, 1900.0, 2600.0, 3400.0][quality]
 	if world and world.vegetation:
 		world.set_vegetation_quality(quality)
+	if world and world.has_method("set_visibility_scale"):
+		world.set_visibility_scale([0.65, 0.85, 1.0, 1.25][quality])
+	CharacterFactory.set_visibility_range([90.0, 140.0, 220.0, 300.0][quality])
+	for i in range(lamp_lights.size()):
+		(lamp_lights[i] as OmniLight3D).visible = i < [0, 3, 6, 6][quality]
 	if v3_world:
 		v3_world.apply_quality(quality)
 	if announce:
 		_toast("🎨 Calidad gráfica: " + quality_names[quality])
-	_save_game()
+	if started:
+		_save_game()
 
 func _save_game() -> void:
 	var cfg := ConfigFile.new()
@@ -1915,6 +1947,13 @@ func _process(delta: float) -> void:
 
 func _update_v3(delta: float) -> void:
 	_camera_free_timer = maxf(0.0, _camera_free_timer - delta)
+	if player and touch:
+		player.reduce_motion = bool(touch.get_settings().get("reduce_motion", false))
+		if current_vehicle:
+			var kmh := current_vehicle.linear_velocity.length() * 3.6
+			player.fov_target = 62.0 + clampf(kmh / 12.0, 0.0, 8.0)
+		else:
+			player.fov_target = 62.0
 	if v3_world:
 		v3_world.update(delta, _actor_pos())
 	if v3_economy:
@@ -1993,6 +2032,10 @@ func _update_activities(delta: float) -> void:
 			_toast("🥁 Se perdió el ritmo. Otra vez, con brío.")
 	if race_active and race_index < ring_points.size():
 		race_time += delta
+		if race_time > 180.0:
+			race_active = false
+			_toast("🏁 Carrera cancelada: se acabó el tiempo (3 min)")
+			return
 		var target: Vector3 = ring_points[race_index]
 		if _actor_pos().distance_to(target) < 3.4:
 			race_index += 1
@@ -2076,7 +2119,7 @@ func _update_sky(_delta: float) -> void:
 	sky_mat.sky_horizon_color = Color(0.10, 0.10, 0.18).lerp(Color(0.78, 0.84, 0.90), day)
 	if elevation > -0.08 and elevation < 0.30:
 		sky_mat.sky_horizon_color = sky_mat.sky_horizon_color.lerp(Color(0.98, 0.55, 0.28), 0.55)
-	env.environment.ambient_light_energy = lerpf(0.22, 0.78, day)
+	env.environment.ambient_light_energy = lerpf(0.20, 0.62, day)
 	env.environment.fog_light_color = sky_mat.sky_horizon_color
 	var win_mat := materials.get("window") as StandardMaterial3D
 	if win_mat:
@@ -2429,6 +2472,8 @@ func _run_smoke_test() -> void:
 	# Calidades 0..3 sin romper.
 	for q in range(4):
 		_apply_quality(q, false)
+	check.call("perf_chunks", int(stats.get("chunks", 0)) > 50 and int(stats.get("mesh_nodes", 0)) > 100)
+	check.call("race_timeout_guard", not race_active)
 	check.call("qualities", quality == 3)
 	_apply_quality(2, false)
 	for i in range(30):

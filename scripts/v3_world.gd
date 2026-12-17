@@ -20,7 +20,9 @@ const RES_CENTER := Vector3(650, 0, 1150)
 const RES_RADII := Vector2(230, 150)
 const WATER_Y := 0.55
 const RIVER_Y := 0.32
-const BOAT_HOME := Vector3(548, WATER_Y, 1092)
+# Junto al extremo del embarcadero (528,1078): antes estaba a 24 m y el
+# interactable (radio 4,2 en main) era inalcanzable sin nadar hasta ella.
+const BOAT_HOME := Vector3(530, WATER_Y, 1081)
 const DOCK_END := Vector3(528, 0.7, 1078)
 # Tramos de río/vado (Guadalope estilizado) del embalse hacia el pueblo.
 const RIVER_PTS := [Vector3(505, 0, 1040), Vector3(390, 0, 800),
@@ -51,7 +53,7 @@ var _mesh_cache: Dictionary = {}
 var _boat_visual: Node3D
 var _oar_l: Node3D
 var _oar_r: Node3D
-var _boat_yaw := 0.7
+var _boat_yaw := -2.17  # proa alineada con el embarcadero
 var _boat_speed := 0.0
 var _boat_occupied := false
 var _row_phase := 0.0
@@ -314,6 +316,11 @@ func build(main_ref: Node) -> void:
 	_interact("fiesta_info", "Acción: consultar el calendario de fiestas",
 		PLAZA + Vector3(-9, 0, -7))
 	set_date(_month, _day)
+	if weather == "auto":
+		# Sin esto el modo auto era «despejado» fijo los primeros 110 s.
+		_pick_auto_weather()
+	else:
+		_apply_weather(weather)
 	apply_quality(_quality)
 	_refresh_fiesta_visibility()
 	_update_boat_transform(0.0)
@@ -561,9 +568,10 @@ func _build_ducks_fish(root: Node3D) -> void:
 		_box(duck, Vector3(0.26, 0.09, 0.34), Vector3(0, 0.30, -0.78), beak_mat)
 		_box(duck, Vector3(0.30, 0.08, 0.42), Vector3(0, 0.20, 0.58), body_mats[i % 3])
 		_ducks.append({"root": duck,
-			"center": RES_CENTER + Vector3(_rng.randf_range(-110, 110), WATER_Y + 0.12,
-				_rng.randf_range(-62, 62)),
-			"radius": _rng.randf_range(14.0, 42.0),
+			# Centro+radio acotados: antes la órbita salía a la orilla/presa.
+			"center": RES_CENTER + Vector3(_rng.randf_range(-80, 80), WATER_Y + 0.12,
+				_rng.randf_range(-40, 40)),
+			"radius": _rng.randf_range(12.0, 34.0),
 			"speed": _rng.randf_range(0.05, 0.11) * (1.0 if i % 2 == 0 else -1.0),
 			"phase": _rng.randf() * TAU})
 	var fish_mat := _mat(Color(0.55, 0.72, 0.78), 0.35, 0.35)
@@ -669,6 +677,7 @@ func set_boat_occupied(on: bool) -> void:
 func drive_boat(delta: float, throttle: float, steer: float) -> void:
 	if boat == null:
 		return
+	delta = clampf(delta, 0.0, 0.05)  # un tirón no atraviesa la orilla
 	throttle = clampf(throttle, -1.0, 1.0)
 	steer = clampf(steer, -1.0, 1.0)
 	# Inercia: acelera despacio, frena con el agua, gira mejor con arrancada.
@@ -778,7 +787,10 @@ func _garland(parent: Node3D, a: Vector3, b: Vector3, sag: float,
 		p.y -= sin(t * PI) * sag
 		var mid := (prev + p) * 0.5
 		var seg := _box(parent, Vector3(0.045, 0.045, prev.distance_to(p)), mid, cable)
-		seg.look_at_from_position(mid, p, Vector3.UP)
+		if seg.is_inside_tree():
+			seg.look_at_from_position(mid, p, Vector3.UP)
+		else:
+			seg.rotation.y = atan2(prev.x - p.x, prev.z - p.z)
 		prev = p
 
 func _bulb_material() -> StandardMaterial3D:
@@ -999,7 +1011,8 @@ func _build_san_anton() -> void:
 		_box(fire, Vector3(3.4, 0.16, 0.55), Vector3(0, 0.52, 4.1),
 			_mat(Color(0.55, 0.42, 0.27), 0.9), 0, true)
 		_fires.append({"root": fire, "cone": cone, "cone2": cone2,
-			"light": light, "particles": sparks, "phase": float(idx) * 2.1})
+			"light": light, "particles": sparks, "phase": float(idx) * 2.1,
+			"out_until": 0.0})
 	_interact("san_anton_hoguera", "Acción: asar patatas en la hoguera de San Antón",
 		spots[0] + Vector3(0, 0, 4.2))
 
@@ -1206,6 +1219,7 @@ func _apply_fog() -> void:
 func set_date(month: int, day: int) -> void:
 	_month = clampi(month, 1, 12)
 	_day = clampi(day, 1, 31)
+	var old_season := season
 	if _month in [3, 4, 5]:
 		season = "primavera"
 	elif _month in [6, 7, 8]:
@@ -1228,6 +1242,8 @@ func set_date(month: int, day: int) -> void:
 		var canopy_scale := 0.55 if season == "invierno" else 1.0
 		for canopy in _peach_canopies:
 			(canopy as MeshInstance3D).scale = Vector3(1.15, 0.82, 1.15) * canopy_scale
+	if _built and weather == "auto" and season != old_season:
+		_pick_auto_weather()  # que no siga nevando al pasar a verano
 	_refresh_fiesta_visibility()
 
 func _date_fiesta(fiesta: String) -> bool:
@@ -1249,8 +1265,15 @@ func start_fiesta(fiesta_name: String) -> String:
 	var valid := ["rompida", "pilar", "san_anton", "navidad"]
 	if not valid.has(fiesta_name):
 		return "🎉 Fiesta no reconocida: " + fiesta_name
+	# Una fiesta manual cada vez: antes se acumulaban rompida+pilar+
+	# san_anton+navidad a la vez (props y colisiones solapados en la plaza).
+	# Las de fecha (calendario) no se tocan.
+	_fiesta_left.clear()
 	_fiesta_left[fiesta_name] = 240.0
 	fiesta_active = fiesta_name
+	if fiesta_name == "san_anton":
+		for fire in _fires:
+			fire["out_until"] = 0.0  # reencender las apagadas a manguera
 	_refresh_fiesta_visibility()
 	match fiesta_name:
 		"rompida":
@@ -1274,6 +1297,24 @@ func fiesta_calendar_text() -> String:
 	lines.append("Embalse de Calanda: barca, embarcadero de pesca y baño al sureste del pueblo.")
 	return "\n".join(lines)
 
+## Apaga hogueras cercanas (manguera de V3Economy la busca por este nombre).
+## Devuelve cuántas ha apagado; se reencienden solas a los 45 s si la fiesta
+## sigue, o al relanzar San Antón. Antes el respaldo de economía ponía
+## light.visible=false y nadie lo restauraba: luz muerta para siempre.
+func extinguish_near(pos: Vector3, radius: float) -> int:
+	var count := 0
+	for fire in _fires:
+		if float(fire.get("out_until", 0.0)) > _time:
+			continue
+		var root := fire["root"] as Node3D
+		if root != null and root.global_position.distance_to(pos) <= radius \
+				and (fire["cone"] as MeshInstance3D).visible:
+			fire["out_until"] = _time + 45.0
+			count += 1
+	if count > 0:
+		_refresh_fiesta_visibility()
+	return count
+
 func _refresh_fiesta_visibility() -> void:
 	var near_plaza := _last_actor.distance_to(PLAZA) < 750.0
 	if _rompida_root != null:
@@ -1287,10 +1328,12 @@ func _refresh_fiesta_visibility() -> void:
 	if _rompida_dust != null:
 		_rompida_dust.emitting = is_inside_tree() and _fiesta_on("rompida") and near_plaza
 	for fire in _fires:
-		var on: bool = _fiesta_on("san_anton")
+		var on: bool = _fiesta_on("san_anton") \
+			and float(fire.get("out_until", 0.0)) <= _time
 		(fire["cone"] as MeshInstance3D).visible = on
 		(fire["cone2"] as MeshInstance3D).visible = on
 		(fire["particles"] as CPUParticles3D).emitting = is_inside_tree() and on and near_plaza
+		(fire["light"] as OmniLight3D).visible = on
 		if not on:
 			(fire["light"] as OmniLight3D).light_energy = 0.0
 
@@ -1314,8 +1357,13 @@ func _river_distance(pos: Vector3, pts: Array) -> float:
 
 func is_in_water(pos: Vector3) -> bool:
 	if _ellipse_norm(pos) <= 1.0 and pos.y < WATER_Y + 1.25:
+		# Sobre el embarcadero (tablones a y≈0,96) no se nada: sin esta
+		# exclusión, andar por el muelle activaba swim_mode en seco.
+		if pos.y > 0.72 and _river_distance(pos,
+				[Vector3(478, 0, 1044), DOCK_END]) < 2.4:
+			return false
 		return true
-	if pos.y < RIVER_Y + 1.1 and (_river_distance(pos, RIVER_PTS) < 6.5
+	if pos.y < RIVER_Y + 0.55 and (_river_distance(pos, RIVER_PTS) < 6.5
 			or _river_distance(pos, SPILL_PTS) < 5.5):
 		return true
 	return false
@@ -1331,6 +1379,13 @@ func water_level_at(pos: Vector3) -> float:
 
 func apply_quality(level: int) -> void:
 	_quality = clampi(level, 0, 3)
+	# main acaba de fijar la niebla base según calidad: adoptarla como base
+	# (antes _fog_base quedaba en el valor de arranque y pisaba la calidad).
+	if _weather_mode == "despejado":
+		var env_obj: Variant = _main_get("env", null)
+		if env_obj is WorldEnvironment \
+				and (env_obj as WorldEnvironment).environment != null:
+			_fog_base = (env_obj as WorldEnvironment).environment.fog_density
 	var factor: float = [0.25, 0.55, 1.0, 1.45][_quality]
 	var emitters: Array = [_rain, _snow, _dust, _rompida_dust]
 	for fire in _fires:
@@ -1353,6 +1408,7 @@ func apply_quality(level: int) -> void:
 func update(delta: float, actor_pos: Vector3) -> void:
 	if not _built:
 		return
+	delta = clampf(delta, 0.0, 0.05)
 	_time += delta
 	_last_actor = actor_pos
 	var time_hours := float(_main_get("time_hours", 10.2))
@@ -1386,7 +1442,7 @@ func update(delta: float, actor_pos: Vector3) -> void:
 			var node: MeshInstance3D = w["node"]
 			var k: float = clampf(w["life"] / 1.6, 0.0, 1.0)
 			(w["mat"] as StandardMaterial3D).albedo_color.a = 0.42 * k
-			node.scale += Vector3(delta * 0.9, delta * 0.5, 1.0)
+			node.scale += Vector3(delta * 0.9, delta * 0.9, 0.0)
 			if w["life"] <= 0.0:
 				node.visible = false
 	_update_reservoir_life(delta, time_hours)
@@ -1468,7 +1524,7 @@ func _update_fiestas(delta: float, actor_pos: Vector3, time_hours: float) -> voi
 	# queda aparcado junto a la verbena.
 	if _toro != null:
 		var target := PLAZA + Vector3(16, 0, 10)
-		var speed := 0.0
+		var speed := 2.2  # sin fiesta vuelve a su sitio (antes quedaba varado)
 		if _fiesta_on("pilar") and actor_pos.distance_to(_toro.position) < 130.0:
 			target = actor_pos
 			speed = 4.3
@@ -1487,10 +1543,15 @@ func _update_fiestas(delta: float, actor_pos: Vector3, time_hours: float) -> voi
 			_toro.rotation.z = sin(_time * 1.6) * 0.02
 		_toro.rotation.y = _toro_yaw
 		_set_interact_pos("pilar_toro", _toro.position)
-	# Hogueras: parpadeo de llama y luz.
+	# Hogueras: parpadeo de llama y luz; reencendido tras la manguera.
 	var san_on := _fiesta_on("san_anton")
 	for fire in _fires:
-		if not san_on:
+		if san_on and float(fire.get("out_until", 0.0)) > 0.0 \
+				and float(fire["out_until"]) <= _time \
+				and not (fire["cone"] as MeshInstance3D).visible:
+			fire["out_until"] = 0.0
+			_refresh_fiesta_visibility()
+		if not san_on or float(fire.get("out_until", 0.0)) > _time:
 			continue
 		var flick := 0.88 + 0.16 * sin(_time * 11.0 + fire["phase"]) \
 			+ 0.08 * sin(_time * 23.0 + fire["phase"] * 2.0)
@@ -1509,14 +1570,16 @@ func _update_fiestas(delta: float, actor_pos: Vector3, time_hours: float) -> voi
 			+ sin(_time * 2.6 + 1.0) * 0.4
 
 func _update_weather(delta: float, actor_pos: Vector3) -> void:
+	# En interiores (fila z=3300) no llueve ni nieva sobre el jugador.
+	var indoors := actor_pos.z > 3000.0
 	if is_inside_tree():
-		var want_rain := _weather_mode in ["lluvia", "tormenta"]
+		var want_rain := _weather_mode in ["lluvia", "tormenta"] and not indoors
 		if _rain != null and _rain.emitting != want_rain:
 			_rain.emitting = want_rain
-		if _snow != null and _snow.emitting != (_weather_mode == "nieve"):
-			_snow.emitting = _weather_mode == "nieve"
-		if _dust != null and _dust.emitting != (_weather_mode == "cierzo"):
-			_dust.emitting = _weather_mode == "cierzo"
+		if _snow != null and _snow.emitting != (_weather_mode == "nieve" and not indoors):
+			_snow.emitting = _weather_mode == "nieve" and not indoors
+		if _dust != null and _dust.emitting != (_weather_mode == "cierzo" and not indoors):
+			_dust.emitting = _weather_mode == "cierzo" and not indoors
 		if _foam != null and not _foam.emitting:
 			_foam.emitting = true
 	if weather == "auto":
@@ -1530,6 +1593,8 @@ func _update_weather(delta: float, actor_pos: Vector3) -> void:
 		_snow.position = actor_pos + Vector3(-2, 15, 0)
 	if _dust != null and _dust.emitting:
 		_dust.position = actor_pos + Vector3(-26, 1.6, -11)
+	if _clouds != null:
+		_clouds.visible = _weather_mode in ["tormenta", "lluvia"] and not indoors
 	if _clouds != null and _clouds.visible:
 		_clouds.position = Vector3(actor_pos.x, 78.0, actor_pos.z)
 		_clouds.rotation.y += delta * 0.008
@@ -1558,22 +1623,41 @@ func _update_weather(delta: float, actor_pos: Vector3) -> void:
 func smoke() -> Dictionary:
 	if not _built:
 		build(null)
+	# Snapshot: el smoke no debe dejar fiesta/barca/clima cambiados.
+	var boat_before := boat_pos
+	var yaw_before := _boat_yaw
+	var speed_before := _boat_speed
+	var occupied_before := _boat_occupied
+	var fiesta_before := _fiesta_left.duplicate()
+	var active_before := fiesta_active
+	var weather_before := weather
+	var month_before := _month
+	var day_before := _day
 	var checks := {}
 	checks["agua_embalse"] = is_in_water(swim_zone_center + Vector3(0, 0.4, 0))
 	checks["agua_rio_vado"] = is_in_water(Vector3(300, 0.5, 560))
 	checks["plaza_seca"] = not is_in_water(PLAZA + Vector3(0, 0.5, 0))
+	checks["muelle_seco"] = not is_in_water(DOCK_END + Vector3(0, 0.96, 0))
+	checks["barca_alcanzable"] = BOAT_HOME.distance_to(DOCK_END) < 4.2
 	checks["nivel_agua"] = water_level_at(swim_zone_center) == WATER_Y \
 		and water_level_at(PLAZA) < -1.0
 	var before := boat_pos
 	set_boat_occupied(true)
 	for i in range(60):
-		drive_boat(0.1, 1.0, 0.15)
+		drive_boat(0.05, 1.0, 0.15)
 	checks["barca_se_mueve"] = boat != null and before.distance_to(boat_pos) > 1.0
 	checks["barca_en_embalse"] = _ellipse_norm(boat_pos) <= 0.95
 	set_boat_occupied(false)
 	var toast := start_fiesta("rompida")
 	checks["rompida_activa"] = _fiesta_on("rompida") and toast != "" \
 		and _rompida_dust != null and _rompida_dust.emitting
+	start_fiesta("pilar")
+	checks["fiesta_unica"] = float(_fiesta_left.get("rompida", 0.0)) <= 0.0 \
+		and _fiesta_on("pilar")
+	start_fiesta("san_anton")
+	var fire_pos: Vector3 = (_fires[0]["root"] as Node3D).global_position
+	checks["manguera_apaga"] = extinguish_near(fire_pos, 7.0) == 1 \
+		and not (_fires[0]["cone"] as MeshInstance3D).visible
 	checks["lluvia"] = set_weather("lluvia") != "" and _weather_mode == "lluvia" \
 		and _rain.emitting and _puddles.visible
 	checks["nieve"] = set_weather("nieve") != "" and _weather_mode == "nieve" \
@@ -1589,8 +1673,17 @@ func smoke() -> Dictionary:
 		and ids.has("san_anton_hoguera") and ids.has("fiesta_info")
 	update(0.016, PLAZA)
 	checks["update_ok"] = true
-	# Deja el mundo como estaba: fecha real y clima automático.
-	var today := Time.get_date_dict_from_system()
-	set_date(int(today.get("month", 4)), int(today.get("day", 10)))
-	set_weather("auto")
+	# Restaurar snapshot completo.
+	boat_pos = boat_before
+	_boat_yaw = yaw_before
+	_boat_speed = speed_before
+	_boat_occupied = occupied_before
+	_fiesta_left = fiesta_before
+	fiesta_active = active_before
+	for fire in _fires:
+		fire["out_until"] = 0.0
+	set_date(month_before, day_before)
+	set_weather(weather_before)
+	_refresh_fiesta_visibility()
+	_update_boat_transform(0.0)
 	return checks

@@ -55,7 +55,9 @@ func _cylinder(parent: Node3D, top_r: float, bottom_r: float, height: float, pos
 		var body := StaticBody3D.new()
 		var shape := CollisionShape3D.new()
 		var cyl := CylinderShape3D.new()
-		cyl.radius = maxf(top_r, bottom_r)
+		# Huella = radio de la base: con max() las torres de refrigeración
+		# (17 arriba / 13 abajo) y los conos de carbón tenían pared invisible.
+		cyl.radius = bottom_r
 		cyl.height = height
 		shape.shape = cyl
 		body.add_child(shape)
@@ -225,8 +227,10 @@ func _build_calandina(origin: Vector3) -> void:
 	_interact("turno", "Acción: turno de palets", origin + Vector3(-20, 0, 12))
 	_interact("carga", "Acción: cargar camión en el muelle", origin + Vector3(-8, 0, -4))
 	# Carretillas de Don Patricio (amarilla) y Don Gitano (morada con calabaza).
+	# Ruta por el pasillo entre filas de palets (pz 6 y 15): antes cruzaba
+	# la fila z=15 y atravesaba cajas con la carga.
 	_make_forklift(root, origin, "Don Patricio", Color(0.95, 0.75, 0.12),
-		[Vector3(-44, 0, 14), Vector3(-44, 0, -2), Vector3(8, 0, -2), Vector3(8, 0, 14)], false)
+		[Vector3(-42, 0, 11.3), Vector3(-42, 0, -2), Vector3(8, 0, -2), Vector3(8, 0, 11.3)], false)
 	_make_forklift(root, origin, "Don Gitano", Color(0.48, 0.28, 0.72),
 		[Vector3(18, 0, 40), Vector3(58, 0, 40), Vector3(58, 0, 8), Vector3(18, 0, 8)], true)
 
@@ -381,10 +385,12 @@ func add_eye(pos: Vector3) -> void:
 	_sphere(root, 0.55, Vector3.ZERO, MaterialsFactory.solid(Color(0.97, 0.96, 0.92), 0.35), Vector3(1, 0.78, 0.55))
 	_sphere(root, 0.30, Vector3(0, 0, -0.34), MaterialsFactory.solid(Color(0.18, 0.45, 0.62), 0.25, 0.2, 0.7), Vector3(1, 1, 0.5))
 	_sphere(root, 0.14, Vector3(0, 0, -0.50), MaterialsFactory.solid(Color(0.05, 0.05, 0.08), 0.3), Vector3(1, 1, 0.5))
-	animated.append({"node": root, "kind": "eye", "speed": 1.6})
+	animated.append({"node": root, "kind": "eye", "speed": 1.6,
+		"base_y": pos.y + 1.6})
 	eyes.append({"node": root, "taken": false, "pos": pos})
 
 func _process(delta: float) -> void:
+	delta = clampf(delta, 0.0, 0.05)  # un tirón no teletransporta carretillas
 	var t := Time.get_ticks_msec() * 0.001
 	for item in animated:
 		var node: Node3D = item["node"]
@@ -396,11 +402,16 @@ func _process(delta: float) -> void:
 			"spin":
 				node.rotation.y += delta * float(item["speed"])
 			"bob":
-				node.position.y += sin(t * float(item["speed"]) * 3.0) * delta * 0.12
+				# Absoluto desde la base: integrando con += el matraz derivaba.
+				if not item.has("base_y"):
+					item["base_y"] = node.position.y
+				node.position.y = float(item["base_y"]) \
+					+ sin(t * float(item["speed"]) * 3.0) * 0.07
 			"eye":
 				if node.visible:
 					node.rotation.y += delta * float(item["speed"])
-					node.position.y = 1.6 + sin(t * 2.2 + node.position.x) * 0.22
+					node.position.y = float(item.get("base_y", 1.6)) \
+						+ sin(t * 2.2 + node.position.x) * 0.22
 			"steam":
 				node.position.y += delta * float(item["speed"])
 				if node.position.y > 62.0:
@@ -419,8 +430,10 @@ func _process(delta: float) -> void:
 	# Carretillas en ruta (cinemáticas; el conductor va sentado encima).
 	for fork in forklifts:
 		var root: Node3D = fork["root"]
+		if not is_instance_valid(root) or (fork["route"] as Array).is_empty():
+			continue
 		if fork["pause"] > 0.0:
-			fork["pause"] -= delta
+			fork["pause"] = maxf(0.0, float(fork["pause"]) - delta)
 			continue
 		var dest: Vector3 = fork["route"][fork["index"]]
 		var to := dest - root.global_position
@@ -465,6 +478,13 @@ func _room(key: String, slot_x: float, w: float, d: float, h: float,
 	_box(root, Vector3(seg, h, 0.5), Vector3(-(1.2 + seg * 0.5), h * 0.5, d * 0.5), wall_mat)
 	_box(root, Vector3(seg, h, 0.5), Vector3(1.2 + seg * 0.5, h * 0.5, d * 0.5), wall_mat)
 	_box(root, Vector3(2.4, h - 3.2, 0.5), Vector3(0, 3.2 + (h - 3.2) * 0.5, d * 0.5), wall_mat)
+	# Puerta cerrada con colisión en el hueco: sin ella se salía andando a la
+	# fila de interiores (z=3300), con current_interior aún activo y el
+	# truco deshecho. Salir es con [E] en la puerta, como dice el toast.
+	_box(root, Vector3(2.4, 3.2, 0.32), Vector3(0, 1.6, d * 0.5),
+		MaterialsFactory.solid(Color(0.38, 0.25, 0.15), 0.8))
+	_box(root, Vector3(0.5, 0.14, 0.14), Vector3(0.82, 1.55, d * 0.5 - 0.24),
+		MaterialsFactory.solid(Color(0.85, 0.70, 0.30), 0.35, 0.8), 0, false)
 	_box(root, Vector3(w + 1.0, 0.4, d + 1.0), Vector3(0, h + 0.2, 0),
 		MaterialsFactory.solid(wall.darkened(0.25), 0.95), 0, false)
 	# Paneles de luz emisivos + una omni suave por sala.
@@ -554,8 +574,10 @@ func _build_interiors(calandina: Vector3, alcaniz: Vector2, andorra: Vector2, ho
 	for tx in [-6.0, 0.0, 6.0]:
 		_table(bar, Vector3(tx, 0, 1.5))
 		_table(bar, Vector3(tx, 0, 5.5))
-	_interact("bar_cafe", "Acción: café solo (2 €, +salud)", Vector3(-1104, 0, INTERIOR_Z - 3.6))
-	_interact("bar_bocadillo", "Acción: bocadillo de tortilla (5 €, +salud)", Vector3(-1096, 0, INTERIOR_Z - 3.6))
+	# Separados 5,5 m del atraco central: con 4 m el «más cercano» de main
+	# (radio 4,2) hacía fácil atracar queriendo un café.
+	_interact("bar_cafe", "Acción: café solo (2 €, +salud)", Vector3(-1105.5, 0, INTERIOR_Z - 3.6))
+	_interact("bar_bocadillo", "Acción: bocadillo de tortilla (5 €, +salud)", Vector3(-1094.5, 0, INTERIOR_Z - 3.6))
 	_interact("atraco:bar", "Acción: atracar el bar (delito)", Vector3(-1100, 0, INTERIOR_Z - 3.4))
 	# --- Casa del jugador (anónima, Virgen del Campo): dormir dentro
 	var casa := _room("casa", -900, 18, 16, 6, Color(0.93, 0.88, 0.78), Color(0.62, 0.48, 0.34),

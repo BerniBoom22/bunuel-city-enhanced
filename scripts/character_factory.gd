@@ -20,6 +20,11 @@ static var _mat_cache: Dictionary = {}
 static var _mesh_cache: Dictionary = {}
 static var use_kenney := true
 static var _kenney_cache: Dictionary = {}
+static var _tint_cache: Dictionary = {}
+## Distancia de visibilidad de cuerpos y accesorios (main puede bajarla por
+## calidad con set_visibility_range(); afecta también a los ya creados).
+static var visibility_range := 220.0
+static var _visibility_roots: Array = []  # WeakRef a cada raíz creada
 const KENNEY_DIR := "res://assets/kenney/mini-characters/"
 const KENNEY_MODELS := ["character-male-a", "character-male-b", "character-male-c",
 	"character-male-d", "character-male-e", "character-male-f", "character-male-g",
@@ -83,6 +88,9 @@ static func _part(parent: Node3D, mesh: Mesh, mat: Material, pos: Vector3,
 	if part_name != "":
 		mi.name = part_name
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	# Sin esto, a >220 m el cuerpo Kenney se culleaba pero gafas/capa/gorra
+	# (piezas procedurales) quedaban flotando visibles por todo el mapa.
+	mi.visibility_range_end = visibility_range
 	parent.add_child(mi)
 	return mi
 
@@ -117,9 +125,30 @@ static func _blob_shadow(root: Node3D, radius: float) -> void:
 	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	m.albedo_color = Color(0.02, 0.02, 0.03, 0.30)
 	mi.material_override = m
-	mi.position.y = 0.015
+	mi.position.y = 0.03  # sobre el suelo, sin z-fighting con la calzada
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = visibility_range
 	root.add_child(mi)
+
+static func _register_visibility(root: Node3D) -> void:
+	_visibility_roots.append(weakref(root))
+	if _visibility_roots.size() > 256:  # poda de referencias muertas
+		_visibility_roots = _visibility_roots.filter(
+			func(w: WeakRef) -> bool: return w.get_ref() != null)
+
+## Ajuste por calidad (nota para main: llamar en _apply_quality, p. ej.
+## [90, 140, 220, 300][quality]). Actualiza también los ya creados.
+static func set_visibility_range(value: float) -> void:
+	visibility_range = clampf(value, 30.0, 600.0)
+	var alive: Array = []
+	for w in _visibility_roots:
+		var root := (w as WeakRef).get_ref() as Node3D
+		if root == null:
+			continue
+		alive.append(w)
+		for node in root.find_children("*", "MeshInstance3D", true, false):
+			(node as MeshInstance3D).visibility_range_end = visibility_range
+	_visibility_roots = alive
 
 ## Opts reconocibles para los personajes emblemáticos (content puede fusionarlas).
 static func preset_opts(person_name: String) -> Dictionary:
@@ -433,6 +462,7 @@ static func _build_person_procedural(shirt: Color, pants: Color, skin: Color, ha
 
 	if opts.has("name_label") and String(opts["name_label"]) != "":
 		_label(root, String(opts["name_label"]), 2.62)
+	_register_visibility(root)
 	return root
 
 # ------------------------------------------------------------------ perro
@@ -495,6 +525,7 @@ static func _build_dog_procedural(color: Color, opts: Dictionary = {}) -> Node3D
 		_part(leg, _box(Vector3(0.15, 0.09, 0.24)), belly, Vector3(0, -0.48, -0.04))
 	if opts.has("name_label") and String(opts["name_label"]) != "":
 		_label(root, String(opts["name_label"]), 1.25)
+	_register_visibility(root)
 	return root
 
 # ------------------------------------------------------------------ animación
@@ -523,6 +554,20 @@ static func set_gesture(root: Node3D, gesture: String, duration: float = 1.6) ->
 static func animate(root: Node3D, speed: float, delta: float, state: String = "") -> void:
 	if root == null:
 		return
+	delta = clampf(delta, 0.0, 0.1)
+	# Lejos de cámara el cuerpo ni se dibuja (visibility_range): no gastar
+	# CPU en clips/esqueleto de los ~45 NPC. Solo caduca el gesto.
+	if root.is_inside_tree():
+		var cam := root.get_viewport().get_camera_3d()
+		if cam != null and cam.global_position.distance_squared_to(
+				root.global_position) > pow(visibility_range + 30.0, 2.0):
+			if String(root.get_meta("gesture", "")) != "":
+				var gt: float = root.get_meta("gesture_t", 0.0) + delta
+				if gt >= float(root.get_meta("gesture_dur", 1.0)):
+					root.set_meta("gesture", "")
+				else:
+					root.set_meta("gesture_t", gt)
+			return
 	if root.has_meta("kenney_anim"):
 		_animate_kenney(root, speed, delta, state)
 	elif String(root.get_meta("kind", "person")) == "dog":
@@ -813,6 +858,43 @@ static func _kenney_model_name(shirt: Color, opts: Dictionary) -> String:
 		"character-female-e", "character-female-f", "character-worker"]
 	return pool[abs(hash(shirt.to_html() + str(opts.get("seed", "")))) % pool.size()]
 
+## Tinte cacheado: sin esto cada personaje duplicaba sus 2 materiales
+## (~90 materiales con la misma textura para 45 NPC).
+static func _tinted(mat: Material, color: Color, strength: float) -> Material:
+	if not (mat is StandardMaterial3D):
+		return mat
+	var key := "%d|%s|%.2f" % [mat.get_instance_id(), color.to_html(), strength]
+	if _tint_cache.has(key):
+		return _tint_cache[key]
+	var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
+	dup.albedo_color = Color.WHITE.lerp(color, strength)
+	_tint_cache[key] = dup
+	return dup
+
+## Raíz de accesorios anclada a un hueso (head/torso). En reposo coincide
+## con Body (compensa escala 2,55, giro PI y pose del hueso), así las
+## coordenadas autorales no cambian; al sentarse/conducir, gafas, dientes,
+## capa, delantal o placa siguen al cuerpo en vez de flotar ~0,4 m.
+static func _bone_accessory_root(model: Node3D, bone_name: String,
+		root_name: String) -> Node3D:
+	var skel := model.find_child("Skeleton3D", true, false) as Skeleton3D
+	if skel == null:
+		return null
+	var idx := skel.find_bone(bone_name)
+	if idx < 0:
+		return null
+	var attach := BoneAttachment3D.new()
+	attach.name = "Acc_" + bone_name
+	attach.bone_name = bone_name
+	skel.add_child(attach)
+	var acc := Node3D.new()
+	acc.name = root_name
+	attach.add_child(acc)
+	var rest_global := model.transform * skel.transform \
+		* skel.get_bone_global_rest(idx)
+	acc.transform = rest_global.affine_inverse()
+	return acc
+
 static func _build_kenney_person(shirt: Color, pants: Color, skin: Color,
 		hair: Color, opts: Dictionary) -> Node3D:
 	var model_name := _kenney_model_name(shirt, opts)
@@ -836,6 +918,9 @@ static func _build_kenney_person(shirt: Color, pants: Color, skin: Color,
 	_blob_shadow(root, 0.44)
 	var body := _pivot(root, Vector3.ZERO, "Body")
 	var model := scene.instantiate() as Node3D
+	if model == null:
+		root.free()
+		return null
 	model.name = "KenneyModel"
 	model.scale = Vector3.ONE * 2.55  # ~1,71 m, acorde a puertas/coches
 	model.rotation.y = PI  # Kenney mira a +Z; el juego usa -Z
@@ -845,15 +930,16 @@ static func _build_kenney_person(shirt: Color, pants: Color, skin: Color,
 	for node in model.find_children("*", "MeshInstance3D", true, false):
 		var mi := node as MeshInstance3D
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-		mi.visibility_range_end = 220.0
+		mi.visibility_range_end = visibility_range
+		if mi.mesh == null:
+			continue
 		for surf in range(mi.mesh.get_surface_count()):
 			var mat := mi.get_surface_override_material(surf)
 			if mat == null:
 				mat = mi.mesh.surface_get_material(surf)
-			if mat is StandardMaterial3D:
-				var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
-				dup.albedo_color = Color.WHITE.lerp(shirt, tint_strength)
-				mi.set_surface_override_material(surf, dup)
+			if mat != null:
+				mi.set_surface_override_material(surf,
+					_tinted(mat, shirt, tint_strength))
 	var anim := model.find_child("AnimationPlayer", true, false) as AnimationPlayer
 	if anim == null:
 		root.free()
@@ -864,115 +950,134 @@ static func _build_kenney_person(shirt: Color, pants: Color, skin: Color,
 			a.loop_mode = Animation.LOOP_LINEAR
 	root.set_meta("kenney_anim", anim)
 	root.set_meta("kenney_clip", "")
-	_kenney_accessories(body, shirt, pants, skin, hair, opts)
+	if root.get_meta("drive_pose", false) and anim.has_animation("drive"):
+		# Pose sentada desde el nacimiento (conductores de tráfico/carretilla
+		# que main no anima cada frame: sin esto quedan de pie en el asiento).
+		anim.play("drive")
+		root.set_meta("kenney_clip", "drive")
+	_kenney_accessories(body, model, model_name, shirt, pants, skin, hair, opts)
 	if opts.has("name_label") and String(opts["name_label"]) != "":
-		_label(root, String(opts["name_label"]), 2.05)
+		# 2,28: sobre casco de worker (2,10 m) y gorra de policía (2,02 m).
+		_label(root, String(opts["name_label"]), 2.28)
+	_register_visibility(root)
 	return root
 
 ## Accesorios procedurales sobre el modelo Kenney (proporciones mini:
 ## cabeza grande centrada en y≈1,32, frente hacia -Z).
-static func _kenney_accessories(body: Node3D, shirt: Color, pants: Color,
+static func _kenney_accessories(body: Node3D, model: Node3D,
+		model_name: String, shirt: Color, pants: Color,
 		skin: Color, hair: Color, opts: Dictionary) -> void:
-	var torso := _pivot(body, Vector3(0, 0.98, 0), "Torso")
+	# torso/head siguen a los huesos; si no hay esqueleto, caen a Body
+	# (coordenadas autorales idénticas en reposo en ambos casos).
+	var torso := _bone_accessory_root(model, "torso", "Torso")
+	if torso == null:
+		torso = body
+	var head := _bone_accessory_root(model, "head", "HeadAcc")
+	if head == null:
+		head = body
 	var white := _mat(Color(0.96, 0.96, 0.94), 0.8)
 	var dark := _mat(Color(0.12, 0.11, 0.13), 0.5)
 	var hair_mat := _mat(opts.get("hair_color", hair), 0.95)
 	if opts.get("cape", false):
-		var cape := _pivot(torso, Vector3(0, 0.10, 0.34), "Cape")
+		var cape := _pivot(torso, Vector3(0, 1.08, 0.34), "Cape")
+		if body.get_parent() != null:
+			body.get_parent().set_meta("cape", cape)
 		var cape_mat := _mat(opts.get("cape_color", Color(0.78, 0.10, 0.14)), 0.85)
 		_part(cape, _box(Vector3(0.85, 1.15, 0.05)), cape_mat, Vector3(0, -0.55, 0.04))
 		_part(cape, _box(Vector3(0.85, 0.10, 0.055)), _mat(Color(0.95, 0.75, 0.15), 0.7),
 			Vector3(0, -1.10, 0.04))
 	if opts.get("emblem", false):
-		_part(body, _sphere(0.17), _mat(Color(0.98, 0.62, 0.30), 0.5, 0.0, 0.25),
+		_part(torso, _sphere(0.17), _mat(Color(0.98, 0.62, 0.30), 0.5, 0.0, 0.25),
 			Vector3(0, 0.92, -0.34), "Emblem", Vector3(1, 1.05, 0.45))
-		_part(body, _sphere(0.08), _mat(Color(0.30, 0.65, 0.30), 0.7),
+		_part(torso, _sphere(0.08), _mat(Color(0.30, 0.65, 0.30), 0.7),
 			Vector3(0.08, 1.10, -0.35), "", Vector3(1.4, 0.45, 0.3), Vector3(0, 0, -0.5))
 	if opts.get("lab_coat", false) or opts.get("coat", false):
 		var coat_mat := _mat(Color(0.94, 0.95, 0.96), 0.85)
-		_part(body, _box(Vector3(0.78, 0.95, 0.06)), coat_mat, Vector3(0, 0.62, 0.30))
+		_part(torso, _box(Vector3(0.78, 0.95, 0.06)), coat_mat, Vector3(0, 0.62, 0.30))
 		for side in [-1.0, 1.0]:
-			_part(body, _box(Vector3(0.26, 0.92, 0.05)), coat_mat,
+			_part(torso, _box(Vector3(0.26, 0.92, 0.05)), coat_mat,
 				Vector3(side * 0.27, 0.64, -0.30), "", Vector3.ONE, Vector3(0, side * -0.15, 0))
 	if opts.get("hi_vis", false):
-		_part(body, _box(Vector3(0.72, 0.52, 0.58)), _mat(Color(0.95, 0.80, 0.10), 0.7, 0.0, 0.22),
+		_part(torso, _box(Vector3(0.72, 0.52, 0.58)), _mat(Color(0.95, 0.80, 0.10), 0.7, 0.0, 0.22),
 			Vector3(0, 0.82, 0))
 		for y in [0.68, 0.96]:
-			_part(body, _box(Vector3(0.74, 0.07, 0.60)), _mat(Color(0.85, 0.88, 0.90), 0.35, 0.5, 0.35),
+			_part(torso, _box(Vector3(0.74, 0.07, 0.60)), _mat(Color(0.85, 0.88, 0.90), 0.35, 0.5, 0.35),
 				Vector3(0, y, 0))
 	if opts.get("apron", false):
-		_part(body, _box(Vector3(0.58, 0.80, 0.04)), _mat(Color(0.92, 0.90, 0.85), 0.9),
+		_part(torso, _box(Vector3(0.58, 0.80, 0.04)), _mat(Color(0.92, 0.90, 0.85), 0.9),
 			Vector3(0, 0.62, -0.32))
 	if opts.get("tie", false):
 		var tie_mat := _mat(opts.get("tie_color", Color(0.65, 0.12, 0.18)), 0.7)
-		_part(body, _box(Vector3(0.13, 0.52, 0.04)), tie_mat, Vector3(0, 0.86, -0.33))
+		_part(torso, _box(Vector3(0.13, 0.52, 0.04)), tie_mat, Vector3(0, 0.86, -0.33))
 	if opts.get("badge", false):
-		_part(body, _sphere(0.07), _mat(Color(0.92, 0.75, 0.25), 0.3, 0.8, 0.2),
+		_part(torso, _sphere(0.07), _mat(Color(0.92, 0.75, 0.25), 0.3, 0.8, 0.2),
 			Vector3(-0.22, 0.98, -0.32), "", Vector3(1, 1.2, 0.4))
 	if opts.get("belt", false):
-		_part(body, _cyl(0.40, 0.42, 0.12, 18),
+		_part(torso, _cyl(0.40, 0.42, 0.12, 18),
 			_mat(opts.get("belt_color", Color(0.95, 0.75, 0.15)), 0.6),
 			Vector3(0, 0.58, 0), "", Vector3(1.05, 1, 0.82))
 	if opts.get("backpack", false):
-		_part(body, _box(Vector3(0.52, 0.68, 0.26)),
+		_part(torso, _box(Vector3(0.52, 0.68, 0.26)),
 			_mat(opts.get("backpack_color", Color(0.85, 0.45, 0.15)), 0.85),
 			Vector3(0, 0.88, 0.38))
 	if opts.get("clipboard", false):
-		var board := _pivot(body, Vector3(-0.58, 0.78, -0.18), "Clipboard")
+		var board := _pivot(torso, Vector3(-0.58, 0.78, -0.18), "Clipboard")
 		board.rotation = Vector3(-0.4, 0.3, 0)
 		_part(board, _box(Vector3(0.38, 0.50, 0.03)), _mat(Color(0.55, 0.38, 0.22), 0.8), Vector3.ZERO)
 		_part(board, _box(Vector3(0.32, 0.43, 0.015)), white, Vector3(0, 0, -0.025))
 	if opts.get("cane", false):
-		_part(body, _cyl(0.025, 0.03, 1.0, 8), _mat(Color(0.45, 0.30, 0.18), 0.8),
+		_part(torso, _cyl(0.025, 0.03, 1.0, 8), _mat(Color(0.45, 0.30, 0.18), 0.8),
 			Vector3(0.58, 0.50, -0.10))
 	if opts.get("pumpkin", false):
-		_part(body, _sphere(0.20), _mat(Color(0.92, 0.48, 0.10), 0.7),
+		_part(torso, _sphere(0.20), _mat(Color(0.92, 0.48, 0.10), 0.7),
 			Vector3(0.55, 0.95, -0.25), "Pumpkin", Vector3(1, 0.85, 1))
-		_part(body, _cyl(0.03, 0.04, 0.10, 6), _mat(Color(0.30, 0.50, 0.20), 0.9),
+		_part(torso, _cyl(0.03, 0.04, 0.10, 6), _mat(Color(0.30, 0.50, 0.20), 0.9),
 			Vector3(0.55, 1.14, -0.25))
 	# Cabeza: pelo rizado/barba/gafas/dientes/antifaz/gorra.
 	if String(opts.get("hair_style", "")) == "curly":
 		for i in range(9):
 			var a := float(i) / 9.0 * TAU
-			_part(body, _sphere(0.16), hair_mat,
+			_part(head, _sphere(0.16), hair_mat,
 				Vector3(cos(a) * 0.34, 1.62 + 0.05 * sin(a * 3.0), sin(a) * 0.34))
-		_part(body, _sphere(0.28), hair_mat, Vector3(0, 1.72, 0.04))
+		_part(head, _sphere(0.28), hair_mat, Vector3(0, 1.72, 0.04))
 	if opts.get("beard", false):
-		_part(body, _sphere(0.34), hair_mat, Vector3(0, 1.08, -0.22), "",
+		_part(head, _sphere(0.34), hair_mat, Vector3(0, 1.08, -0.22), "",
 			Vector3(1.05, 0.85, 0.85))
 	if opts.get("teeth", false):
-		_part(body, _box(Vector3(0.26, 0.16, 0.04)), white, Vector3(0, 1.10, -0.48))
-		_part(body, _box(Vector3(0.025, 0.16, 0.045)), _mat(Color(0.75, 0.72, 0.65), 0.8),
+		_part(head, _box(Vector3(0.26, 0.16, 0.04)), white, Vector3(0, 1.10, -0.48))
+		_part(head, _box(Vector3(0.025, 0.16, 0.045)), _mat(Color(0.75, 0.72, 0.65), 0.8),
 			Vector3(0, 1.10, -0.48))
 	if opts.get("glasses", false):
 		var lens := _mat(Color(0.55, 0.75, 0.85, 0.45), 0.1, 0.6)
 		for side in [-1.0, 1.0]:
-			_part(body, _box(Vector3(0.26, 0.22, 0.02)), lens, Vector3(side * 0.20, 1.36, -0.50))
-			_part(body, _box(Vector3(0.28, 0.035, 0.025)), dark, Vector3(side * 0.20, 1.48, -0.50))
-			_part(body, _box(Vector3(0.28, 0.035, 0.025)), dark, Vector3(side * 0.20, 1.24, -0.50))
-		_part(body, _box(Vector3(0.12, 0.035, 0.025)), dark, Vector3(0, 1.44, -0.50))
+			_part(head, _box(Vector3(0.26, 0.22, 0.02)), lens, Vector3(side * 0.20, 1.36, -0.50))
+			_part(head, _box(Vector3(0.28, 0.035, 0.025)), dark, Vector3(side * 0.20, 1.48, -0.50))
+			_part(head, _box(Vector3(0.28, 0.035, 0.025)), dark, Vector3(side * 0.20, 1.24, -0.50))
+		_part(head, _box(Vector3(0.12, 0.035, 0.025)), dark, Vector3(0, 1.44, -0.50))
 	if opts.get("safety_glasses", false):
-		_part(body, _box(Vector3(0.72, 0.24, 0.03)), _mat(Color(0.65, 0.90, 0.95, 0.40), 0.08, 0.4),
+		_part(head, _box(Vector3(0.72, 0.24, 0.03)), _mat(Color(0.65, 0.90, 0.95, 0.40), 0.08, 0.4),
 			Vector3(0, 1.36, -0.50))
-		_part(body, _box(Vector3(0.74, 0.05, 0.04)), _mat(Color(0.15, 0.65, 0.60), 0.6),
+		_part(head, _box(Vector3(0.74, 0.05, 0.04)), _mat(Color(0.15, 0.65, 0.60), 0.6),
 			Vector3(0, 1.50, -0.49))
 	if opts.get("mask", false):
-		_part(body, _sphere(0.50), _mat(opts.get("mask_color", Color(0.78, 0.12, 0.16)), 0.7),
+		_part(head, _sphere(0.50), _mat(opts.get("mask_color", Color(0.78, 0.12, 0.16)), 0.7),
 			Vector3(0, 1.38, -0.16), "Mask", Vector3(1.02, 0.42, 0.82))
 		for side in [-1.0, 1.0]:
-			_part(body, _sphere(0.07), white, Vector3(side * 0.19, 1.38, -0.52), "",
+			_part(head, _sphere(0.07), white, Vector3(side * 0.19, 1.38, -0.52), "",
 				Vector3(1.2, 0.8, 0.4))
-	if opts.get("hat", false):
+	# worker ya trae casco y male-c gorra de policía en la malla: no duplicar.
+	if opts.get("hat", false) and model_name not in ["character-worker",
+			"character-male-c"]:
 		var hat_mat := _mat(opts.get("cap_color", Color(0.80, 0.14, 0.14)), 0.8)
 		if String(opts.get("hat_style", "cap")) == "helmet":
-			_part(body, _sphere(0.54), hat_mat, Vector3(0, 1.66, 0), "", Vector3(1, 0.62, 1))
-			_part(body, _cyl(0.62, 0.62, 0.05, 20), hat_mat, Vector3(0, 1.62, 0))
+			_part(head, _sphere(0.54), hat_mat, Vector3(0, 1.66, 0), "", Vector3(1, 0.62, 1))
+			_part(head, _cyl(0.62, 0.62, 0.05, 20), hat_mat, Vector3(0, 1.62, 0))
 		elif String(opts.get("hat_style", "cap")) == "beanie":
-			_part(body, _sphere(0.52), hat_mat, Vector3(0, 1.64, 0.02), "", Vector3(1, 0.68, 1))
-			_part(body, _sphere(0.11), white, Vector3(0, 1.98, 0.02))
+			_part(head, _sphere(0.52), hat_mat, Vector3(0, 1.64, 0.02), "", Vector3(1, 0.68, 1))
+			_part(head, _sphere(0.11), white, Vector3(0, 1.98, 0.02))
 		else:
-			_part(body, _sphere(0.52), hat_mat, Vector3(0, 1.66, 0.02), "", Vector3(1, 0.55, 1))
-			_part(body, _box(Vector3(0.55, 0.05, 0.45)), hat_mat, Vector3(0, 1.62, -0.62))
+			_part(head, _sphere(0.52), hat_mat, Vector3(0, 1.66, 0.02), "", Vector3(1, 0.55, 1))
+			_part(head, _box(Vector3(0.55, 0.05, 0.45)), hat_mat, Vector3(0, 1.62, -0.62))
 
 static func _build_kenney_dog(color: Color, opts: Dictionary) -> Node3D:
 	var scene := _kenney_scene("res://assets/kenney/cube-pets/animal-dog.glb")
@@ -992,21 +1097,24 @@ static func _build_kenney_dog(color: Color, opts: Dictionary) -> Node3D:
 	_blob_shadow(root, 0.55)
 	var body := _pivot(root, Vector3.ZERO, "Body")
 	var model := scene.instantiate() as Node3D
+	if model == null:
+		root.free()
+		return null
 	model.name = "KenneyModel"
 	model.rotation.y = PI
 	body.add_child(model)
 	for node in model.find_children("*", "MeshInstance3D", true, false):
 		var mi := node as MeshInstance3D
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-		mi.visibility_range_end = 160.0
+		mi.visibility_range_end = visibility_range
+		if mi.mesh == null:
+			continue
 		for surf in range(mi.mesh.get_surface_count()):
 			var mat := mi.get_surface_override_material(surf)
 			if mat == null:
 				mat = mi.mesh.surface_get_material(surf)
-			if mat is StandardMaterial3D:
-				var dup := (mat as StandardMaterial3D).duplicate() as StandardMaterial3D
-				dup.albedo_color = Color.WHITE.lerp(color, 0.35)
-				mi.set_surface_override_material(surf, dup)
+			if mat != null:
+				mi.set_surface_override_material(surf, _tinted(mat, color, 0.35))
 	var anim := model.find_child("AnimationPlayer", true, false) as AnimationPlayer
 	if anim == null:
 		root.free()
@@ -1018,7 +1126,8 @@ static func _build_kenney_dog(color: Color, opts: Dictionary) -> Node3D:
 	root.set_meta("kenney_anim", anim)
 	root.set_meta("kenney_clip", "")
 	if opts.has("name_label") and String(opts["name_label"]) != "":
-		_label(root, String(opts["name_label"]), 1.45)
+		_label(root, String(opts["name_label"]), 1.75)  # sobre las orejas
+	_register_visibility(root)
 	return root
 
 static func _animate_kenney(root: Node3D, speed: float, delta: float, state: String) -> void:
@@ -1067,8 +1176,10 @@ static func _animate_kenney(root: Node3D, speed: float, delta: float, state: Str
 		anim.play(clip, 0.18)
 		root.set_meta("kenney_clip", clip)
 	anim.speed_scale = speed_scale
-	# Capa de Don Juanito ondeando sobre el modelo.
-	var cape := _node(root, "Body/Torso/Cape")
+	# Capa de Don Juanito ondeando sobre el modelo (anclada al torso).
+	var cape := (root.get_meta("cape") as Node3D) if root.has_meta("cape") else null
+	if cape == null or not is_instance_valid(cape):
+		cape = _node(root, "Body/Torso/Cape")
 	if cape:
 		var t := Time.get_ticks_msec() * 0.001 + float(root.get_meta("anim_seed", 0.0))
 		cape.rotation.x = -0.10 - clampf(speed * 0.055, 0.0, 0.55) \

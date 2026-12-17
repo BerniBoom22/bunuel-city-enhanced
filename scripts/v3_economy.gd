@@ -85,6 +85,17 @@ func _ensure_state() -> void:
 	for key in defaults.keys():
 		if not state.has(key):
 			state[key] = defaults[key]
+	# Guardado corrupto/editado no debe romper índices ni precios.
+	state["negocio_nivel"] = clampi(int(state["negocio_nivel"]), 0, 3)
+	state["cosecha"] = clampi(int(state["cosecha"]), 0, COSECHA_MAX)
+	state["coche_mejora"] = clampi(int(state["coche_mejora"]), 0, MOTOR_MAX)
+	state["dia_cobrado"] = int(state["dia_cobrado"])
+	for key in ["garaje_ampliado", "casa_alcaniz", "casa_andorra",
+			"autoescuela_aprobada"]:
+		state[key] = bool(state[key])
+	if not (state["coche_color"] is Array) \
+			or (state["coche_color"] as Array).size() < 3:
+		state["coche_color"] = []
 
 func _has(obj: Object, prop: String) -> bool:
 	if obj == null:
@@ -519,6 +530,8 @@ func daily_income(day_index: int) -> int:
 
 # ------------------------------------------------------------------ acciones
 func handle_action(id_value: String, main_ref: Node) -> String:
+	if main_ref == null:
+		return ""
 	_ensure_state()
 	if main_ref != null:
 		_main = main_ref
@@ -598,6 +611,14 @@ func handle_action(id_value: String, main_ref: Node) -> String:
 		"v3:autoescuela":
 			return _start_exam(main_ref)
 		"v3:bomberos_manguera":
+			if not hose_active and _hose_truck != null \
+					and is_instance_valid(_hose_truck) \
+					and _hose_truck.is_inside_tree() \
+					and _hose_truck.global_position.distance_to(
+						Vector3(104, 0, 160.8)) > 45.0:
+				# El chorro sale del camión: si está al otro lado del mapa,
+				# abrir desde el cartel mojaba un sitio invisible.
+				return "El camión está lejos: tráelo al parque para abrir la manguera 🚒"
 			hose_active = not hose_active
 			_hose_timer = 0.0
 			if _hose:
@@ -626,8 +647,9 @@ func _find_garage_vehicle(main_ref: Node) -> GameVehicle:
 	var best_d := 1e9
 	for v in candidates:
 		if v is GameVehicle and not (v as GameVehicle).is_police:
-			var d := (HOUSE_POS + Vector3(11, 0, 1)).distance_to(
-				(v as GameVehicle).global_position)
+			var vpos: Vector3 = (v as GameVehicle).global_position \
+				if (v as Node).is_inside_tree() else (v as GameVehicle).position
+			var d := (HOUSE_POS + Vector3(11, 0, 1)).distance_to(vpos)
 			if d < best_d:
 				best_d = d
 				best = v
@@ -659,7 +681,7 @@ func _paint_car(main_ref: Node) -> String:
 	var vehicle := _find_garage_vehicle(main_ref)
 	if vehicle == null:
 		return "No hay coche que pintar: guarda uno en el garaje primero 🚗"
-	if not _spend(main_ref, PRICE_PINTAR):
+	if _money(main_ref) < PRICE_PINTAR:
 		return _no_money(PRICE_PINTAR, main_ref)
 	# Siguiente color de la paleta tras el actual (si lo hay).
 	var idx := 0
@@ -671,8 +693,11 @@ func _paint_car(main_ref: Node) -> String:
 				idx = (i + 1) % PAINT_PALETTE.size()
 				break
 	var color: Color = PAINT_PALETTE[idx]
-	state["coche_color"] = [color.r, color.g, color.b]
 	var parts := _repaint(vehicle, color)
+	if parts <= 0:
+		return "Este vehículo no admite pintura en el taller 🚗"
+	_spend(main_ref, PRICE_PINTAR)
+	state["coche_color"] = [color.r, color.g, color.b]
 	if _has(main_ref, "garage_saved"):
 		var saved: Dictionary = main_ref.get("garage_saved")
 		saved["color"] = [color.r, color.g, color.b]
@@ -708,7 +733,7 @@ func _start_exam(main_ref: Node) -> String:
 	_exam_timer = 90.0
 	_cone_cooldowns.clear()
 	_refresh_rings()
-	return "¡Examen! Pasa por los 4 aros en orden, sin tirar conos (-%d €) 🎓" % price
+	return "¡Examen! En coche, pasa por los 4 aros en orden, sin tirar conos (-%d €) 🎓" % price
 
 func _refresh_rings() -> void:
 	for i in range(_exam_rings.size()):
@@ -719,6 +744,7 @@ func _refresh_rings() -> void:
 
 # ------------------------------------------------------------------ update
 func update(delta: float, actor_pos: Vector3) -> void:
+	delta = clampf(delta, 0.0, 0.05)
 	_elapsed += delta
 	_trade_block = maxf(0.0, _trade_block - delta)
 	_kebab_free_timer = maxf(0.0, _kebab_free_timer - delta)
@@ -743,6 +769,9 @@ func _update_exam(delta: float, actor_pos: Vector3) -> void:
 		exam_active = false
 		_refresh_rings()
 		last_event = "Examen suspendido por tiempo. El bombo no espera 🎓"
+		return
+	# A pie no cuenta: antes se aprobaba corriendo entre aros.
+	if _has(_main, "current_vehicle") and _main.get("current_vehicle") == null:
 		return
 	# Conos: pisarlos cuenta como golpe (con enfriamiento por cono).
 	for i in range(_exam_cones.size()):
@@ -918,7 +947,7 @@ func _wet_pedestrians(target: Vector3, _delta: float) -> void:
 # ------------------------------------------------------------------ smoke
 ## Compra negocio/garaje, vende y compra cosecha, pinta, cobra un día y
 ## comprueba los vehículos nuevos. Restaura dinero, state, precio y el
-## color del coche pintado; no deja cambios salvo last_event limpio.
+## color/materiales del coche, examen, manguera y last_event.
 func smoke(main_ref: Node) -> Dictionary:
 	var checks := {}
 	if main_ref == null:
@@ -931,7 +960,15 @@ func smoke(main_ref: Node) -> Dictionary:
 	var price_before := peach_price
 	var vehicle := _find_garage_vehicle(main_ref)
 	var paint_before: Variant = vehicle.get_meta("paint_color", null) \
-		if vehicle else null
+		if vehicle and vehicle.has_meta("paint_color") else null
+	var mats_before: Array = []
+	if vehicle:
+		for child in vehicle.get_children():
+			var mi := child as MeshInstance3D
+			mats_before.append([mi, mi.material_override] if mi else [null, null])
+	var event_before := last_event
+	var exam_before := [exam_active, exam_index, _exam_timer, _exam_attempts]
+	var hose_before := hose_active
 	var saved_before: Variant = null
 	if _has(main_ref, "garage_saved"):
 		saved_before = (main_ref.get("garage_saved") as Dictionary).duplicate(true)
@@ -986,10 +1023,21 @@ func smoke(main_ref: Node) -> Dictionary:
 		main_ref.set("money", money_before)
 	if saved_before != null:
 		main_ref.set("garage_saved", saved_before)
+	for pair in mats_before:
+		if pair[0] != null and is_instance_valid(pair[0]):
+			(pair[0] as MeshInstance3D).material_override = pair[1]
 	if vehicle and paint_before is Color:
-		_repaint(vehicle, paint_before)
+		vehicle.set_meta("paint_color", paint_before)
+	exam_active = exam_before[0]
+	exam_index = exam_before[1]
+	_exam_timer = exam_before[2]
+	_exam_attempts = exam_before[3]
+	hose_active = hose_before
+	if _hose:
+		_hose.emitting = hose_active
 	_refresh_signs()
-	last_event = ""
+	_refresh_rings()
+	last_event = event_before
 	var ok := true
 	for key in checks.keys():
 		ok = ok and bool(checks[key])

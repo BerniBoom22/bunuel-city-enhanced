@@ -74,6 +74,8 @@ var _settings := {
 	"sensitivity": 1.0,     # cámara
 	"button_scale": 1.0,
 	"tilt_steering": false, # girar inclinando el móvil (vehicle/boat)
+	"reduce_motion": false, # accesibilidad: sin inercia de cámara
+	"haptics": true,        # vibración al pulsar
 }
 var _mode := "hidden"
 var _seen_touch := false
@@ -255,8 +257,9 @@ func set_mode(mode: String) -> void:
 	_release_all_pointers()
 	_camera_velocity = Vector2.ZERO
 	_pinch_prev_dist = 0.0
+	if mode in ["hidden", "vehicle", "boat"]:
+		_sprint_toggle = false  # que no siga corriendo al bajar del coche
 	if mode == "hidden":
-		_sprint_toggle = false
 		_reset_outputs()
 	_relayout()
 	_refresh_visibility()
@@ -310,7 +313,7 @@ func touch_available() -> bool:
 
 
 func vibrate(ms: int) -> void:
-	if ms <= 0:
+	if ms <= 0 or not bool(_settings.get("haptics", true)):
 		return
 	if DisplayServer.is_touchscreen_available() or _seen_touch:
 		Input.vibrate_handheld(clampi(ms, 1, 200))
@@ -507,6 +510,10 @@ func _relayout() -> void:
 			p.x = vp.x - p.x - sz.x
 			if top_ids.has(id):
 				p.y += 62.0 * s  # no tapar el HUD de salud/dinero de main
+		# Ningún botón fuera del área segura (notch/barra de gestos),
+		# ni con button_scale y DPI al máximo.
+		p.x = clampf(p.x, ml, maxf(ml, vp.x - mr - sz.x))
+		p.y = clampf(p.y, mt, maxf(mt, vp.y - mb - sz.y))
 		b.size = sz
 		b.position = p
 		b.font_px = (21.0 if id == "action" else 17.0) * s
@@ -593,10 +600,11 @@ func _pointer_down(index: int, point: Vector2) -> bool:
 	var in_joy_half := point.x >= vp.x * 0.5 if left_handed else point.x < vp.x * 0.5
 	if _mode in ["foot", "swim"] and in_joy_half and _joy_index == NO_POINTER:
 		var r := _joy_view.radius
+		var mg := _safe_margins(vp)
 		_joy_index = index
 		_joy_origin = Vector2(
-			clampf(point.x, r + 8.0, vp.x - r - 8.0),
-			clampf(point.y, r + 8.0, vp.y - r - 8.0))
+			clampf(point.x, mg.x + r * 0.55, vp.x - mg.z - r * 0.55),
+			clampf(point.y, mg.y + r * 0.55, vp.y - mg.w - r * 0.55))
 		_joy_knob = _joy_origin
 		_pointers[index] = {"role": "joystick", "id": "", "pos": point, "last": point}
 		_update_joystick(point)
@@ -620,8 +628,17 @@ func _pointer_drag(index: int, point: Vector2, relative: Vector2, velocity: Vect
 		"button":
 			var b := _buttons[p["id"]] as TouchButton
 			if not Rect2(b.position, b.size).grow(30.0).has_point(point):
-				# Deslizar fuera suelta el botón (pedales, subir/bajar...).
-				p["role"] = "dead"
+				# Deslizar de un pedal a otro (gas->freno, ◀->▶) transfiere
+				# el dedo al botón continuo de destino; deslizar a la nada
+				# o a un botón de acción lo suelta sin dispararlo.
+				var continuous := ["gas", "brake", "steer_left", "steer_right",
+					"swim_up", "swim_down", "handbrake"]
+				var dest := _button_at(point)
+				if continuous.has(String(p["id"])) and continuous.has(dest) \
+						and not _held(dest):
+					p["id"] = dest
+				else:
+					p["role"] = "dead"
 				_sync_button_visuals()
 		"joystick":
 			_update_joystick(point)
@@ -662,7 +679,8 @@ func _pointer_up(index: int) -> void:
 				if other["role"] == "camera":
 					other["last"] = other["pos"]
 			_camera_velocity = Vector2.ZERO
-		elif _camera_velocity.length() < 140.0:
+		elif _camera_velocity.length() < 140.0 \
+				or bool(_settings.get("reduce_motion", false)):
 			_camera_velocity = Vector2.ZERO
 		# Si iba rápido, _process sigue emitiendo con inercia decreciente.
 	_sync_button_visuals()
@@ -686,8 +704,19 @@ func _camera_pointers() -> Array:
 
 
 func _update_joystick(point: Vector2) -> void:
-	var offset := point - _joy_origin
 	var max_r := _joy_view.radius
+	# Joystick flotante que sigue al dedo: si te pasas de largo, el origen
+	# se desplaza para poder invertir la dirección sin levantar el dedo.
+	var offset := point - _joy_origin
+	if offset.length() > max_r * 1.45:
+		_joy_origin = point - offset.normalized() * max_r * 1.45
+		var vp := _viewport_size()
+		var mg := _safe_margins(vp)
+		_joy_origin.x = clampf(_joy_origin.x, mg.x + max_r * 0.4,
+			vp.x - mg.z - max_r * 0.4)
+		_joy_origin.y = clampf(_joy_origin.y, mg.y + max_r * 0.4,
+			vp.y - mg.w - max_r * 0.4)
+		offset = point - _joy_origin
 	var raw_mag := clampf(offset.length() / max_r, 0.0, 1.0)
 	var dir := offset.normalized() if offset.length() > 0.5 else Vector2.ZERO
 	_joy_knob = _joy_origin + dir * raw_mag * max_r
@@ -766,6 +795,8 @@ func _process(delta: float) -> void:
 	if not is_active():
 		return
 	# Inercia de cámara tras soltar un arrastre rápido.
+	if bool(_settings.get("reduce_motion", false)):
+		_camera_velocity = Vector2.ZERO
 	if _camera_pointers().is_empty() and _camera_velocity.length() > 25.0:
 		_emit_drag(_camera_velocity * delta * float(_settings["sensitivity"]))
 		_camera_velocity *= exp(-delta * 4.2)
@@ -778,7 +809,12 @@ func _process(delta: float) -> void:
 	if _mode in ["vehicle", "boat"]:
 		throttle_target = (1.0 if _held("gas") else 0.0) \
 			- (1.0 if _held("brake") else 0.0)
-	var throttle_rate := 3.2 if throttle_target != 0.0 else 5.0
+	# El freno entra más rápido que el gas (seguridad) y soltar, rápido.
+	var throttle_rate := 5.0
+	if throttle_target < vehicle_throttle:
+		throttle_rate = 7.0  # hacia freno/marcha atrás
+	elif throttle_target > 0.0:
+		throttle_rate = 3.6  # gas progresivo
 	vehicle_throttle = move_toward(vehicle_throttle, throttle_target,
 		throttle_rate * delta)
 	# Dirección: botones (izquierda +1, como la A de main) o inclinación.
@@ -798,7 +834,9 @@ func _process(delta: float) -> void:
 				steer_target = _tilt_steer
 			else:
 				_tilt_steer = 0.0
-	var steer_rate := 4.5 if steer_target != 0.0 else 6.5
+	# La progresividad fina la pone vehicle.gd según velocidad; aquí solo
+	# quitar el escalón del botón sin añadir lag de doble suavizado.
+	var steer_rate := 6.0 if steer_target != 0.0 else 8.0
 	vehicle_steer = move_toward(vehicle_steer, steer_target, steer_rate * delta)
 	# Nado vertical.
 	var swim_target := 0.0
@@ -910,6 +948,46 @@ func simulate_for_test() -> Dictionary:
 	_process(0.5)
 	result["swim_vertical"] = swim_vertical
 	_pointer_up(18)
+	# Deslizar gas -> freno transfiere el dedo sin levantarlo.
+	set_mode("vehicle")
+	var brake_b := _buttons["brake"] as TouchButton
+	_pointer_down(19, gas_b.position + gas_b.size * 0.5)
+	_pointer_drag(19, brake_b.position + brake_b.size * 0.5,
+		Vector2(-160, 0), Vector2.ZERO)
+	_process(0.5)
+	result["pedal_transfer_brake"] = vehicle_throttle < -0.9
+	_pointer_up(19)
+	_process(0.5)
+	# Joystick que sigue al dedo: arrastrar muy lejos e invertir.
+	set_mode("foot")
+	var joy2 := Vector2(vp.x * 0.18, vp.y * 0.72)
+	_pointer_down(20, joy2)
+	_pointer_drag(20, joy2 + Vector2(0, -_joy_view.radius * 3.0),
+		Vector2(0, -200), Vector2.ZERO)
+	var origin_followed := _joy_origin.y < joy2.y - _joy_view.radius
+	_pointer_drag(20, _joy_origin + Vector2(0, _joy_view.radius),
+		Vector2(0, 200), Vector2.ZERO)
+	result["joystick_follow_reverse"] = origin_followed and move_vector.y > 0.5
+	_pointer_up(20)
+	# reduce_motion: soltar un arrastre rápido no deja inercia.
+	apply_settings({"reduce_motion": true})
+	_pointer_down(21, cam_start)
+	_pointer_drag(21, cam_start + Vector2(60, 0), Vector2(60, 0),
+		Vector2(900, 0))
+	_pointer_up(21)
+	result["reduce_motion_no_inertia"] = _camera_velocity == Vector2.ZERO
+	apply_settings({"reduce_motion": false})
+	# Todos los botones dentro del viewport con escala máxima.
+	apply_settings({"button_scale": 1.6})
+	set_mode("vehicle")
+	var layout_inside := true
+	for id in _buttons.keys():
+		var bb := _buttons[id] as TouchButton
+		if bb.position.x < 0.0 or bb.position.y < 0.0 \
+				or bb.position.x + bb.size.x > vp.x + 0.5 \
+				or bb.position.y + bb.size.y > vp.y + 0.5:
+			layout_inside = false
+	result["layout_inside"] = layout_inside
 	# Restaurar.
 	_release_all_pointers()
 	_reset_outputs()
@@ -927,5 +1005,9 @@ func simulate_for_test() -> Dictionary:
 		and float(result["vehicle_throttle"]) > 0.9 \
 		and float(result["vehicle_steer"]) > 0.9 \
 		and float(result["swim_vertical"]) > 0.9 \
+		and bool(result["pedal_transfer_brake"]) \
+		and bool(result["joystick_follow_reverse"]) \
+		and bool(result["reduce_motion_no_inertia"]) \
+		and bool(result["layout_inside"]) \
 		and bool(result["settings_restored"])
 	return result

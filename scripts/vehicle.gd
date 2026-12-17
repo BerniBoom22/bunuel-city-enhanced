@@ -26,6 +26,8 @@ var variant := "sedan"
 var max_engine := 460.0
 var wheel_fl: VehicleWheel3D
 var wheel_fr: VehicleWheel3D
+var wheel_rl: VehicleWheel3D
+var wheel_rr: VehicleWheel3D
 var beacon_r: MeshInstance3D
 var beacon_b: MeshInstance3D
 var brake_lights: Array = []
@@ -39,6 +41,13 @@ var _omni_b: OmniLight3D
 var _horn: AudioStreamPlayer3D
 var _h_was := false
 var _l_was := false
+# --- Conducción (pulido bloque B) ---
+var _slip_front := 2.6
+var _slip_rear := 2.3
+var _drive_age := 0.0     # tiempo desde el último drive()
+var _drive_active := false
+var _braking := false
+var _base_angular_damp := 0.35
 
 static var _mat_cache: Dictionary = {}
 static var _mesh_cache: Dictionary = {}
@@ -117,20 +126,38 @@ static func create(color: Color, police: bool = false, vehicle_name: String = "C
 		else:
 			v.variant = "sedan"
 	# v3: masa/motor coherentes con el tamaño visual de cada variante nueva.
-	# La física sigue siendo la misma (dirección delantera, tracción trasera);
-	# el radio de rueda se compensa con wheel_rest_length en _build_special
-	# para que la altura de marcha no cambie. Compromiso documentado: el
-	# quad no es 4x4 y el tractor no tiene marchas cortas, solo más masa.
+	# El radio de rueda se compensa con wheel_rest_length en _build_special
+	# para que la altura de marcha no cambie. Bloque B: quad y tractor con
+	# tracción a las 4 ruedas, centro de masas más bajo en los altos y
+	# amortiguación angular para que no vuelquen ni trompeen al girar.
+	v.angular_damp = 0.35
+	v.linear_damp = 0.02
 	match v.variant:
 		"quad":
 			v.mass = 70.0
-			v.max_engine = 320.0
+			v.max_engine = 300.0
+			v.center_of_mass = Vector3(0, -0.18, 0)
+			v.angular_damp = 0.55
+			v._slip_front = 2.9
+			v._slip_rear = 2.6
 		"tractor":
 			v.mass = 240.0
-			v.max_engine = 380.0
+			v.max_engine = 360.0
+			v.center_of_mass = Vector3(0, -0.30, 0)
+			v.angular_damp = 0.65
+			v._slip_front = 3.0
+			v._slip_rear = 2.9
 		"bomberos":
 			v.mass = 280.0
 			v.max_engine = 560.0
+			v.center_of_mass = Vector3(0, -0.38, 0)
+			v.angular_damp = 0.65
+			v._slip_front = 2.7
+			v._slip_rear = 2.5
+		"van", "pickup":
+			v.center_of_mass = Vector3(0, -0.32, 0)
+			v.angular_damp = 0.45
+	v._base_angular_damp = v.angular_damp
 	v._build(color, police)
 	return v
 
@@ -281,7 +308,7 @@ func _build(color: Color, police: bool) -> void:
 		wheel.suspension_max_force = 8000.0
 		wheel.damping_compression = 1.4
 		wheel.damping_relaxation = 1.8
-		wheel.wheel_friction_slip = 2.4
+		wheel.wheel_friction_slip = _slip_front if i < 2 else _slip_rear
 		wheel.use_as_steering = i < 2
 		wheel.use_as_traction = i >= 2
 		add_child(wheel)
@@ -308,6 +335,10 @@ func _build(color: Color, police: bool) -> void:
 			wheel_fl = wheel
 		elif i == 1:
 			wheel_fr = wheel
+		elif i == 2:
+			wheel_rl = wheel
+		else:
+			wheel_rr = wheel
 
 	_mark_paint(paint, color)
 	_add_horn()
@@ -344,11 +375,14 @@ func _add_wheels_special(positions: Array, radii: Array, width: float,
 		wheel.suspension_travel = 0.28
 		wheel.suspension_stiffness = 14.0
 		wheel.suspension_max_force = 9000.0
-		wheel.damping_compression = 1.4
-		wheel.damping_relaxation = 1.8
-		wheel.wheel_friction_slip = 2.4
+		# Los pesados con más amortiguación: menos balanceo al girar/frenar.
+		var damp := 1.25 if variant == "quad" else 1.9
+		wheel.damping_compression = damp
+		wheel.damping_relaxation = damp + 0.5
+		wheel.wheel_friction_slip = _slip_front if i < 2 else _slip_rear
 		wheel.use_as_steering = i < 2
-		wheel.use_as_traction = i >= 2
+		# Quad y tractor 4x4; bomberos tracción trasera.
+		wheel.use_as_traction = i >= 2 or variant in ["quad", "tractor"]
 		add_child(wheel)
 		var tire := MeshInstance3D.new()
 		tire.mesh = _cyl_mesh(radius, width, 20)
@@ -365,6 +399,10 @@ func _add_wheels_special(positions: Array, radii: Array, width: float,
 			wheel_fl = wheel
 		elif i == 1:
 			wheel_fr = wheel
+		elif i == 2:
+			wheel_rl = wheel
+		else:
+			wheel_rr = wheel
 
 func _add_spots_special(x: float, y: float, z: float) -> void:
 	for sx in [-1.0, 1.0]:
@@ -573,45 +611,146 @@ func set_siren(on: bool) -> void:
 func speed_kmh() -> float:
 	return linear_velocity.length() * 3.6
 
+## Parámetros por variante: [vel. máx m/s, vel. máx atrás, giro máx a
+## baja velocidad (rad), distancia entre ejes aprox.]. Antes no había
+## tope: el quad pasaba de 200 km/h y la marcha atrás de 30 km/h.
+func _drive_params() -> Array:
+	match variant:
+		"quad": return [21.7, 5.6, 0.58, 1.36]      # 78 / 20 km/h
+		"tractor": return [11.7, 3.9, 0.46, 2.36]   # 42 / 14 km/h
+		"bomberos": return [24.4, 5.0, 0.40, 3.70]  # 88 / 18 km/h
+		"van", "pickup": return [33.9, 6.9, 0.50, 2.84]
+		_: return [36.7, 7.8, 0.54, 2.84]           # sedan/hatch 132 km/h
+
 func drive(delta: float, throttle: float, steer_input: float, handbrake: bool) -> void:
+	_drive_age = 0.0
+	_drive_active = true
+	if sleeping:
+		sleeping = false
+	throttle = clampf(throttle, -1.0, 1.0)
+	steer_input = clampf(steer_input, -1.0, 1.0)
+	var params := _drive_params()
+	var top_speed: float = params[0]
+	var reverse_top: float = params[1]
+	var base_steer: float = params[2]
+	var wheelbase: float = params[3]
 	var forward_speed := -global_transform.basis.z.dot(linear_velocity)
-	steering = move_toward(steering, steer_input * 0.52, delta * 3.2)
+	var speed := linear_velocity.length()
+
+	# Dirección progresiva: el giro máximo cae con la velocidad para que
+	# la velocidad de guiñada se mantenga jugable (~0,62 rad/s). Antes
+	# 0,52 rad a cualquier velocidad = trompo seguro a 70 km/h.
+	# Velocidad total, no la frontal: derrapando de lado la frontal
+	# cae y el giro permitido explotaba (realimentación = trompo).
+	var speed_steer := atan(0.62 * wheelbase / maxf(speed, 2.0))
+	var max_steer := minf(base_steer, maxf(speed_steer, 0.05))
+	var steer_target := steer_input * max_steer
+	# Aplicar giro más despacio cuanto más rápido; soltar, rápido (el
+	# volante vuelve solo y el coche se endereza).
+	var applying := absf(steer_target) > absf(steering) \
+		and signf(steer_target) == signf(steering if steering != 0.0 else steer_target)
+	var steer_rate := lerpf(4.4, 1.7, clampf(speed / top_speed, 0.0, 1.0)) \
+		if applying else 6.5
+	steering = move_toward(steering, steer_target, delta * steer_rate)
+
 	var reversing := false
+	_braking = false
+	var brake_power := 15.0 * clampf(mass / 140.0, 0.8, 1.5)
 	if throttle > 0.05:
-		engine_force = -max_engine * throttle
-		brake = 0.0
+		if forward_speed < -1.0:
+			# Rodando hacia atrás y pisando gas: primero frenar.
+			engine_force = 0.0
+			brake = brake_power
+			_braking = true
+		else:
+			# Motor que se apaga al acercarse a la velocidad punta.
+			var taper := clampf((top_speed - forward_speed) \
+				/ (top_speed * 0.20), 0.0, 1.0)
+			engine_force = -max_engine * throttle * taper
+			brake = 1.2 if forward_speed > top_speed + 3.0 else 0.0
 	elif throttle < -0.05:
 		if forward_speed > 1.0:
 			engine_force = 0.0
-			brake = 14.0
+			brake = brake_power * -throttle
+			_braking = true
 		else:
-			engine_force = max_engine * 0.55 * -throttle
+			var taper := clampf((reverse_top + forward_speed) \
+				/ (reverse_top * 0.6), 0.0, 1.0)
+			engine_force = max_engine * 0.55 * -throttle * taper
 			brake = 0.0
 			reversing = true
 	else:
+		# Sin pedal: freno motor suave en marcha, retención al parar
+		# (que no se vaya cuesta abajo al soltar en una rampa).
 		engine_force = 0.0
-		brake = 2.0
+		brake = 0.7 if speed > 2.0 else 7.0
+		_braking = speed > 2.0
+
 	if handbrake:
-		brake = 18.0
-		if wheel_fl:
-			wheel_fl.wheel_friction_slip = 1.1
-		if wheel_fr:
-			wheel_fr.wheel_friction_slip = 1.1
+		# Derrape de verdad: se suelta el eje TRASERO (antes se bajaba el
+		# agarre delantero y brake=18 anclaba el coche: 71→1 km/h en 2 s).
+		# Con gas se puede mantener el derrape; sin gas frena suave.
+		brake = maxf(brake, 3.5 if throttle > 0.05 else 6.0)
+		engine_force *= 0.75
+		_braking = true
+		# A alta velocidad se suelta menos el eje trasero: soltarlo del
+		# todo a 100 km/h es trompo, no derrape.
+		var loose := lerpf(1.30, _slip_rear - 0.25,
+			clampf(speed / top_speed, 0.0, 1.0))
+		_set_wheel_slip(_slip_front + 0.15, loose)
+		angular_damp = _base_angular_damp + 0.9  # derrape sin trompo
 	else:
-		if wheel_fl:
-			wheel_fl.wheel_friction_slip = 2.4
-		if wheel_fr:
-			wheel_fr.wheel_friction_slip = 2.4
+		_set_wheel_slip(_slip_front, _slip_rear)
+		angular_damp = _base_angular_damp
+
+	# Asistencia de estabilidad: si la guiñada se dispara (derrape
+	# pasado, bordillo) un contrapar suave evita el trompo sin quitar
+	# el derrape controlable a velocidad moderada.
+	var yaw_excess := absf(angular_velocity.y) - 1.35
+	if yaw_excess > 0.0 and speed > 6.0:
+		apply_torque_impulse(Vector3(0,
+			-signf(angular_velocity.y) * yaw_excess * mass * 0.030, 0))
+
+	# Carga aerodinámica suave a alta velocidad si hay contacto: pega el
+	# coche al suelo sin aplastar la suspensión en parado.
+	if speed > 12.0 and wheel_fl and wheel_fl.is_in_contact():
+		apply_central_force(Vector3.DOWN * mass * speed * speed * 0.004)
+
 	for tail in brake_lights:
 		var m := (tail as MeshInstance3D).material_override as StandardMaterial3D
 		if m:
-			m.emission_energy_multiplier = 2.4 if throttle < -0.05 or handbrake else 0.7
+			m.emission_energy_multiplier = 2.4 if _braking else 0.7
 	if _reverse_mat:
 		_reverse_mat.emission_energy_multiplier = 2.0 if reversing else 0.15
+
+func _set_wheel_slip(front: float, rear: float) -> void:
+	if wheel_fl:
+		wheel_fl.wheel_friction_slip = front
+	if wheel_fr:
+		wheel_fr.wheel_friction_slip = front
+	if wheel_rl:
+		wheel_rl.wheel_friction_slip = rear
+	if wheel_rr:
+		wheel_rr.wheel_friction_slip = rear
 
 func stop() -> void:
 	engine_force = 0.0
 	brake = 16.0
+	_drive_active = false
+	_set_wheel_slip(_slip_front, _slip_rear)
+
+## Vigilancia: si main deja de llamar a drive() (diálogo abierto en
+## marcha, patrulla que pierde las estrellas…) el último engine_force
+## quedaba aplicado para siempre. A los 0,3 s sin drive(), a parar.
+func _physics_process(delta: float) -> void:
+	if not _drive_active:
+		return
+	_drive_age += delta
+	if _drive_age > 0.3:
+		engine_force = 0.0
+		brake = maxf(brake, 9.0)
+		steering = move_toward(steering, 0.0, delta * 3.0)
+		_set_wheel_slip(_slip_front, _slip_rear)
 
 ## Al bajar del coche / cambiar de modo táctil, que no quede gas fantasma.
 func clear_touch_input() -> void:

@@ -5,15 +5,21 @@ extends Node3D
 ## locales (x = este, z = sur) por tools/osm_to_world.py.
 ##
 ## Rendimiento (web móvil, calidad Media): todo el decorado va fusionado en
-## mallas por material Y por pueblo (buckets "material@pueblo"), de modo que
-## el frustum culling descarta los otros dos pueblos enteros. Árboles,
-## hierba y farolas van instanciados (MultiMesh) también por pueblo.
+## mallas por material Y rejilla de chunks (buckets "material@cx,cz";
+## 512 m, 1024 m superficies planas, 2048 m suelo base; los chunks
+## dispersos se fusionan en superceldas al volcar). Cada
+## MeshInstance lleva su origen en el centro del chunk y vértices relativos,
+## así el frustum culling, las cascadas de sombra y el visibility_range de
+## los materiales de detalle (ventanas/puertas/props) descartan por barrio
+## y no por pueblo entero. Árboles, hierba y farolas van instanciados
+## (MultiMesh) también por chunk, con tronco+copa y farola fusionados en
+## una sola malla con color de vértice (mitad de draw calls).
 ## Los quads comparten vértices (4 vértices/quad, no 6) y las ventanas se
 ## espacian más que en la v1 para pagar balcones/tejados/props sin disparar
-## el total de vértices (ver stats["verts"] en el print de arranque).
+## el total de vértices. Cifras en stats/perf_stats() (print de arranque).
 
 var mats: Dictionary = {}
-var buckets: Dictionary = {}        # "material@pueblo" -> {v, n, uv, c, i}
+var buckets: Dictionary = {}        # "material@cx,cz" -> {v,n,uv,c,i,key,origin}
 var collision_faces: PackedVector3Array = PackedVector3Array()
 var pois: Array = []                # {name, pos:Vector3, town}
 var road_segments: Array = []       # {a:Vector2, b:Vector2, kind, name}
@@ -26,7 +32,13 @@ var stats := {
 	"parked_cars": 0, "crosswalks": 0, "chimneys": 0, "antennas": 0,
 	"solar": 0, "clothes": 0, "terraces": 0, "fountains": 0, "grass": 0,
 	"lamps": 0, "verts": 0, "tris": 0, "buckets": 0,
+	# Rendimiento (Bloque A): chunks/nodos/draw calls estimados y tiempos.
+	"chunks": 0, "mesh_nodes": 0, "mm_nodes": 0, "draw_est": 0,
+	"collision_faces": 0, "collision_shapes": 0,
+	"gen_ms": 0, "mats_ms": 0, "flush_ms": 0,
 }
+## Estadísticas de rendimiento accesibles para main/smoke (ver perf_stats()).
+var perf: Dictionary = {}
 var rng := RandomNumberGenerator.new()
 var vegetation: Node3D
 var label_root: Node3D
@@ -41,6 +53,8 @@ var _plaza_candidate: Dictionary = {}  # town -> {pos, prio}
 var _graffiti_done: Dictionary = {}
 var _region_counts: Dictionary = {}  # region -> {clave: n} para topes por pueblo
 var _building_obstacles: Array = []    # Vector3(x, z, radio) del pueblo en curso
+var _poi_seen: Dictionary = {}         # "nombre@pueblo" -> true (dedupe O(1))
+var _ranged_nodes: Array = []          # {node, base} para set_visibility_scale
 
 # Topes de decorado POR PUEBLO (Calanda se construye primero y no debe
 # comerse el presupuesto de Alcañiz/Andorra): protegen la calidad Media.
@@ -60,6 +74,28 @@ const CAP_GRASS := 1100
 const CAP_LAMPS := 285
 const TREE_CAPS := {"plaza": 330, "olive": 680, "pine": 430}
 
+# Rejilla de chunks para culling/LOD. 512 m equilibra draw calls visibles
+# (~decenas) con vértices descartados; las superficies planas (sin sombra,
+# pocos tris por m2) usan celdas de 1024 m para no multiplicar nodos.
+const CHUNK_SIZE := 512.0
+const CHUNK_SIZE_FLAT := 1024.0
+const FLAT_KEYS := ["ground", "field", "asphalt", "sidewalk", "water"]
+# Solo estos proyectan sombra: el resto ni entra en el pase de sombras.
+const SHADOW_KEYS := ["wall", "brick", "stone", "roof", "industrial"]
+# Distancia máxima (m, desde el centro del chunk) de los materiales de
+# detalle: a esa distancia una ventana/persiana mide 1-2 px y la niebla ya
+# la tapa; la estructura (muros/tejados/calles) no tiene límite.
+# Ojo: visibility_range mide desde el ORIGEN del nodo (centro del chunk),
+# no desde el AABB (verificado en Godot 4.8): la geometría del borde
+# cercano se oculta ~256 m antes de la cifra nominal.
+const VIS_RANGE := {
+	"window": 820.0, "door": 820.0, "shutter": 680.0, "awning": 680.0,
+	"detail": 620.0, "railing": 720.0, "solar": 760.0, "graffiti": 600.0,
+}
+const VIS_TREE := 1500.0
+const VIS_GRASS := 380.0
+const VIS_LAMP := 700.0
+
 const SHOP_NAMES := [
 	"PANADERÍA LA ESPIGA", "BAR EL TAMBOR", "CARNICERÍA LA HUERTA",
 	"PELUQUERÍA MARINA", "FERRETERÍA EL ARCO", "CAFÉ PLAZA",
@@ -76,11 +112,29 @@ const ROAD_WIDTH := {
 
 # ------------------------------------------------------------- primitivas
 
-func _bucket(key: String) -> Dictionary:
-	var full := key + "@" + region
+func _chunk_size(key: String) -> float:
+	if key == "ground":
+		return 2048.0  # plano base: celdas grandes, apenas tris por m2
+	return CHUNK_SIZE_FLAT if key in FLAT_KEYS else CHUNK_SIZE
+
+## Bucket del chunk que contiene `center` (centroide de la primitiva; las
+## primitivas que cruzan el borde van enteras a un chunk, su AABB real lo
+## refleja). Los vértices se guardan relativos a "origin" (centro del
+## chunk) para que el MeshInstance nazca ya colocado y el
+## visibility_range mida desde el chunk, no desde el origen del mundo.
+func _bucket(key: String, center: Vector3) -> Dictionary:
+	var size := _chunk_size(key)
+	var cx := floori(center.x / size)
+	var cz := floori(center.z / size)
+	# Sin región en la clave: la celda ya es espacial y así el suelo global,
+	# el de pueblo y la carretera de enlace comparten bucket si coinciden.
+	var full := key + "@" + str(cx) + "," + str(cz)
 	if not buckets.has(full):
 		buckets[full] = {"v": PackedVector3Array(), "n": PackedVector3Array(),
-			"uv": PackedVector2Array(), "c": PackedColorArray(), "i": PackedInt32Array()}
+			"uv": PackedVector2Array(), "c": PackedColorArray(),
+			"i": PackedInt32Array(), "key": key, "cell": Vector2i(cx, cz),
+			"size": size, "region": region,
+			"origin": Vector3((float(cx) + 0.5) * size, 0.0, (float(cz) + 0.5) * size)}
 	return buckets[full]
 
 func _auto_uv(p: Vector3, n: Vector3, s: float) -> Vector2:
@@ -90,8 +144,9 @@ func _auto_uv(p: Vector3, n: Vector3, s: float) -> Vector2:
 		return Vector2(p.z, -p.y) * s
 	return Vector2(p.x, -p.y) * s
 
-func _push_vert(b: Dictionary, p: Vector3, n: Vector3, col: Color, uv: Vector2) -> void:
-	b["v"].append(p)
+func _push_vert(b: Dictionary, p: Vector3, n: Vector3, col: Color, uv: Vector2,
+		origin: Vector3) -> void:
+	b["v"].append(p - origin)
 	b["n"].append(n)
 	b["c"].append(col)
 	b["uv"].append(uv)
@@ -101,11 +156,12 @@ func add_tri(key: String, a: Vector3, b: Vector3, c: Vector3, col: Color, uv_sca
 	if n.length() < 0.0001:
 		return
 	n = n.normalized()
-	var bk := _bucket(key)
+	var bk := _bucket(key, (a + b + c) / 3.0)
+	var o: Vector3 = bk["origin"]
 	var base: int = bk["v"].size()
-	_push_vert(bk, a, n, col, _auto_uv(a, n, uv_scale))
-	_push_vert(bk, b, n, col, _auto_uv(b, n, uv_scale))
-	_push_vert(bk, c, n, col, _auto_uv(c, n, uv_scale))
+	_push_vert(bk, a, n, col, _auto_uv(a, n, uv_scale), o)
+	_push_vert(bk, b, n, col, _auto_uv(b, n, uv_scale), o)
+	_push_vert(bk, c, n, col, _auto_uv(c, n, uv_scale), o)
 	bk["i"].append_array(PackedInt32Array([base, base + 1, base + 2]))
 
 func add_tri_uv(key: String, a: Vector3, b: Vector3, c: Vector3, col: Color,
@@ -114,11 +170,12 @@ func add_tri_uv(key: String, a: Vector3, b: Vector3, c: Vector3, col: Color,
 	if n.length() < 0.0001:
 		return
 	n = n.normalized()
-	var bk := _bucket(key)
+	var bk := _bucket(key, (a + b + c) / 3.0)
+	var o: Vector3 = bk["origin"]
 	var base: int = bk["v"].size()
-	_push_vert(bk, a, n, col, ua)
-	_push_vert(bk, b, n, col, ub)
-	_push_vert(bk, c, n, col, uc)
+	_push_vert(bk, a, n, col, ua, o)
+	_push_vert(bk, b, n, col, ub, o)
+	_push_vert(bk, c, n, col, uc, o)
 	bk["i"].append_array(PackedInt32Array([base, base + 1, base + 2]))
 
 ## Quad con vértices compartidos (4 en vez de 6). Orden a-b-c-d en el perímetro.
@@ -127,12 +184,13 @@ func add_quad(key: String, a: Vector3, b: Vector3, c: Vector3, d: Vector3, col: 
 	if n.length() < 0.0001:
 		return
 	n = n.normalized()
-	var bk := _bucket(key)
+	var bk := _bucket(key, (a + c) * 0.5)
+	var o: Vector3 = bk["origin"]
 	var base: int = bk["v"].size()
-	_push_vert(bk, a, n, col, _auto_uv(a, n, uv_scale))
-	_push_vert(bk, b, n, col, _auto_uv(b, n, uv_scale))
-	_push_vert(bk, c, n, col, _auto_uv(c, n, uv_scale))
-	_push_vert(bk, d, n, col, _auto_uv(d, n, uv_scale))
+	_push_vert(bk, a, n, col, _auto_uv(a, n, uv_scale), o)
+	_push_vert(bk, b, n, col, _auto_uv(b, n, uv_scale), o)
+	_push_vert(bk, c, n, col, _auto_uv(c, n, uv_scale), o)
+	_push_vert(bk, d, n, col, _auto_uv(d, n, uv_scale), o)
 	bk["i"].append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
 
 func add_quad_uv(key: String, a: Vector3, b: Vector3, c: Vector3, d: Vector3, col: Color,
@@ -141,20 +199,22 @@ func add_quad_uv(key: String, a: Vector3, b: Vector3, c: Vector3, d: Vector3, co
 	if n.length() < 0.0001:
 		return
 	n = n.normalized()
-	var bk := _bucket(key)
+	var bk := _bucket(key, (a + c) * 0.5)
+	var o: Vector3 = bk["origin"]
 	var base: int = bk["v"].size()
-	_push_vert(bk, a, n, col, ua)
-	_push_vert(bk, b, n, col, ub)
-	_push_vert(bk, c, n, col, uc)
-	_push_vert(bk, d, n, col, ud)
+	_push_vert(bk, a, n, col, ua, o)
+	_push_vert(bk, b, n, col, ub, o)
+	_push_vert(bk, c, n, col, uc, o)
+	_push_vert(bk, d, n, col, ud, o)
 	bk["i"].append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
 
 ## Quad con normal explícita y orden de vértices tal cual (Godot: frente CW).
 func _quad_lit(key: String, pts: Array, uvs: Array, col: Color, normal: Vector3) -> void:
-	var bk := _bucket(key)
+	var bk := _bucket(key, (pts[0] + pts[2]) * 0.5)
+	var o: Vector3 = bk["origin"]
 	var base: int = bk["v"].size()
 	for i in range(4):
-		_push_vert(bk, pts[i], normal, col, uvs[i])
+		_push_vert(bk, pts[i], normal, col, uvs[i], o)
 	bk["i"].append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
 
 ## Quad garantizando que la normal mira hacia `desired` (invierte si hace falta).
@@ -164,6 +224,27 @@ func _quad_toward(key: String, pts: Array, uvs: Array, col: Color, desired: Vect
 		pts = [pts[0], pts[3], pts[2], pts[1]]
 		uvs = [uvs[0], uvs[3], uvs[2], uvs[1]]
 	add_quad_uv(key, pts[0], pts[1], pts[2], pts[3], col, uvs[0], uvs[1], uvs[2], uvs[3])
+
+## Como _quad_toward pero con color por vértice (AO/grime de zócalo en
+## fachadas sin coste: mismo quad, degradado interpolado por la GPU).
+func _quad_toward_cols(key: String, pts: Array, uvs: Array, cols: Array,
+		desired: Vector3) -> void:
+	var n: Vector3 = (pts[1] - pts[0]).cross(pts[3] - pts[0])
+	if n.length() < 0.0001:
+		return
+	if n.dot(desired) < 0.0:
+		pts = [pts[0], pts[3], pts[2], pts[1]]
+		uvs = [uvs[0], uvs[3], uvs[2], uvs[1]]
+		cols = [cols[0], cols[3], cols[2], cols[1]]
+	n = n.normalized()
+	if n.dot(desired) < 0.0:
+		n = -n
+	var bk := _bucket(key, (pts[0] + pts[2]) * 0.5)
+	var o: Vector3 = bk["origin"]
+	var base: int = bk["v"].size()
+	for i in range(4):
+		_push_vert(bk, pts[i], n, cols[i], uvs[i], o)
+	bk["i"].append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
 
 ## Quad vertical centrado mirando hacia `outward` (ventanas, puertas, rótulos…).
 func _quad_facing(key: String, center: Vector3, outward: Vector3, w: float, h: float,
@@ -178,10 +259,11 @@ func _quad_facing(key: String, center: Vector3, outward: Vector3, w: float, h: f
 	var pts := [center - hw - hh, center - hw + hh, center + hw + hh, center + hw - hh]
 	var uvs := [Vector2(uv_rect.position.x, uv_rect.end.y), Vector2(uv_rect.position.x, uv_rect.position.y),
 		Vector2(uv_rect.end.x, uv_rect.position.y), Vector2(uv_rect.end.x, uv_rect.end.y)]
-	var bk := _bucket(key)
+	var bk := _bucket(key, center)
+	var o: Vector3 = bk["origin"]
 	var base: int = bk["v"].size()
 	for i in range(4):
-		_push_vert(bk, pts[i], outward, col, uvs[i])
+		_push_vert(bk, pts[i], outward, col, uvs[i], o)
 	bk["i"].append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
 
 func _collide_quad(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> void:
@@ -389,8 +471,10 @@ func _obb(pts: Array, area: float) -> Dictionary:
 # ------------------------------------------------------------------ build
 
 func build(towns: Array) -> Dictionary:
+	var t0 := Time.get_ticks_msec()
 	rng.seed = 20261216
 	mats = MaterialsFactory.make_all()
+	stats["mats_ms"] = Time.get_ticks_msec() - t0
 	vegetation = Node3D.new()
 	vegetation.name = "Vegetation"
 	add_child(vegetation)
@@ -404,11 +488,48 @@ func build(towns: Array) -> Dictionary:
 	region = "link"
 	_connecting_roads(towns)
 	region = ""
+	var t_flush := Time.get_ticks_msec()
 	_flush_meshes()
 	_flush_vegetation()
 	_flush_collision()
+	stats["flush_ms"] = Time.get_ticks_msec() - t_flush
+	stats["gen_ms"] = Time.get_ticks_msec() - t0
+	perf = perf_stats()
+	print("WorldBuilder: ", stats, " vegetation=", vegetation_counts())
 	return {"pois": pois, "road_segments": road_segments, "road_polylines": road_polylines,
-		"street_points": street_points, "stats": stats, "materials": mats}
+		"street_points": street_points, "stats": stats, "materials": mats,
+		"perf": perf}
+
+## Resumen de rendimiento para que main lo imprima en arranque/smoke sin
+## tocar stats: chunks y nodos de malla/MultiMesh, draw calls estimados si
+## todo estuviera en pantalla (el culling por chunk/visibility_range deja
+## los visibles en decenas), vértices/triángulos y tiempos de generación.
+func perf_stats() -> Dictionary:
+	return {
+		"chunks": stats["chunks"], "chunk_size": CHUNK_SIZE,
+		"mesh_nodes": stats["mesh_nodes"], "mm_nodes": stats["mm_nodes"],
+		"label_nodes": stats["labels"] + stats["sign_labels"],
+		"draw_est_total": stats["draw_est"],
+		"verts": stats["verts"], "tris": stats["tris"],
+		"materials": mats.size(),
+		"collision_faces": stats["collision_faces"],
+		"collision_shapes": stats["collision_shapes"],
+		"gen_ms": stats["gen_ms"], "mats_ms": stats["mats_ms"],
+		"flush_ms": stats["flush_ms"],
+	}
+
+## Escala los visibility_range de detalle/vegetación/rótulos según
+## calidad (main puede llamar p. ej. [0.65, 0.85, 1.0, 1.25][quality]
+## desde _apply_quality). La estructura no tiene rango y no se toca.
+func set_visibility_scale(factor: float) -> void:
+	for entry in _ranged_nodes:
+		var node: GeometryInstance3D = entry["node"]
+		if is_instance_valid(node):
+			node.visibility_range_end = float(entry["base"]) * factor
+	if label_root:
+		for l in label_root.get_children():
+			if l.has_meta("vis_base"):
+				(l as Label3D).visibility_range_end = float(l.get_meta("vis_base")) * factor
 
 ## Calidad de vegetación sin romper main: main hoy hace vegetation.visible =
 ## quality > 0; si pasa a llamar a esto, Baja conserva árboles ralos en vez
@@ -420,6 +541,8 @@ func set_vegetation_quality(level: int) -> void:
 	var tree_frac: float = [0.4, 0.75, 1.0, 1.0][clampi(level, 0, 3)]
 	var grass_frac: float = [0.0, 0.5, 1.0, 1.0][clampi(level, 0, 3)]
 	for entry in _veg_multimeshes:
+		if entry["kind"] in ["lamp", "lamp_bulb"]:
+			continue  # las farolas no se adelgazan con la vegetación
 		var mm: MultiMesh = entry["mm"]
 		var frac: float = grass_frac if entry["kind"] == "grass" else tree_frac
 		mm.visible_instance_count = int(float(entry["full"]) * frac)
@@ -438,23 +561,39 @@ func vegetation_counts() -> Dictionary:
 		out["lamps"] += (lamps_by_region[reg] as Array).size()
 	return out
 
+## Plano de suelo en rejilla de celdas ~chunk: un solo quad gigante tendría
+## un AABB de 10 km que anula el frustum culling de su bucket.
+func _ground_plane(center: Vector2, half: Vector2, y: float, col: Color,
+		uv_scale: float, cell: float) -> void:
+	var nx := maxi(1, int(ceil(half.x * 2.0 / cell)))
+	var nz := maxi(1, int(ceil(half.y * 2.0 / cell)))
+	for ix in range(nx):
+		for iz in range(nz):
+			var x0 := center.x - half.x + half.x * 2.0 * float(ix) / float(nx)
+			var x1 := center.x - half.x + half.x * 2.0 * float(ix + 1) / float(nx)
+			var z0 := center.y - half.y + half.y * 2.0 * float(iz) / float(nz)
+			var z1 := center.y - half.y + half.y * 2.0 * float(iz + 1) / float(nz)
+			_quad_lit("ground", [Vector3(x0, y, z0), Vector3(x1, y, z0),
+				Vector3(x1, y, z1), Vector3(x0, y, z1)],
+				[Vector2(x0, z0) * uv_scale, Vector2(x1, z0) * uv_scale,
+					Vector2(x1, z1) * uv_scale, Vector2(x0, z1) * uv_scale],
+				col, Vector3.UP)
+
 func _ground() -> void:
-	_quad_lit("ground", [Vector3(-5200, -0.08, -4200), Vector3(5200, -0.08, -4200),
-		Vector3(5200, -0.08, 4200), Vector3(-5200, -0.08, 4200)],
-		[Vector2(-104, -84), Vector2(104, -84), Vector2(104, 84), Vector2(-104, 84)],
-		Color(0.68, 0.61, 0.47), Vector3.UP)
+	_ground_plane(Vector2.ZERO, Vector2(5200, 4200), -0.08,
+		Color(0.68, 0.61, 0.47), 0.02, 2048.0)
+	# Una sola caja de colisión con la misma cobertura y cota superior
+	# (y=-0.05) que las 572 baldosas anteriores: menos nodos y broadphase.
 	var body := StaticBody3D.new()
 	body.name = "GroundBody"
 	add_child(body)
-	var tile := 400.0
 	var box := BoxShape3D.new()
-	box.size = Vector3(tile, 1.0, tile)
-	for gx in range(-13, 13):
-		for gz in range(-11, 11):
-			var shape := CollisionShape3D.new()
-			shape.shape = box
-			shape.position = Vector3((float(gx) + 0.5) * tile, -0.55, (float(gz) + 0.5) * tile)
-			body.add_child(shape)
+	box.size = Vector3(10400.0, 1.0, 8800.0)
+	var shape := CollisionShape3D.new()
+	shape.shape = box
+	shape.position = Vector3(0, -0.55, 0)
+	body.add_child(shape)
+	stats["collision_shapes"] += 1
 
 func _load_town(path: String) -> Dictionary:
 	var f := FileAccess.open(path, FileAccess.READ)
@@ -471,12 +610,8 @@ func _build_town(town: Dictionary) -> void:
 	var data := _load_town(town["path"])
 	if data.is_empty():
 		return
-	_quad_lit("ground", [Vector3(offset.x - 1500, -0.04, offset.y - 1300),
-		Vector3(offset.x + 1500, -0.04, offset.y - 1300),
-		Vector3(offset.x + 1500, -0.04, offset.y + 1300),
-		Vector3(offset.x - 1500, -0.04, offset.y + 1300)],
-		[Vector2(-45, -39), Vector2(45, -39), Vector2(45, 39), Vector2(-45, 39)],
-		Color(0.72, 0.66, 0.52), Vector3.UP)
+	_ground_plane(offset, Vector2(1500, 1300), -0.04,
+		Color(0.72, 0.66, 0.52), 0.03, CHUNK_SIZE_FLAT)
 	var infill_candidates: Array = []
 	for el in data.get("elements", []):
 		var tags: Dictionary = el.get("tags", {})
@@ -518,23 +653,27 @@ func _build_town(town: Dictionary) -> void:
 		_infill(infill_candidates, offset, int(town.get("infill_cap", 700)))
 
 func _add_poi(name_value: String, p: Vector2, town_name: String, label: bool) -> void:
-	for existing in pois:
-		if existing["name"] == name_value and existing["town"] == town_name:
-			return
+	var seen_key := name_value + "@" + town_name
+	if _poi_seen.has(seen_key):
+		return
+	_poi_seen[seen_key] = true
 	pois.append({"name": name_value, "pos": Vector3(p.x, 0, p.y), "town": town_name})
 	if label and stats["labels"] < 90:
 		stats["labels"] += 1
 		var l := Label3D.new()
 		l.text = name_value
 		l.font_size = 96
-		l.pixel_size = 0.012
+		l.pixel_size = 0.013
 		l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 		l.no_depth_test = false
-		l.modulate = Color(1, 0.98, 0.9)
-		l.outline_size = 12
-		l.outline_modulate = Color(0.12, 0.08, 0.05, 0.85)
+		l.modulate = Color(1, 0.98, 0.90)
+		l.outline_size = 18
+		l.outline_modulate = Color(0.10, 0.06, 0.03, 0.92)
 		l.position = Vector3(p.x, 11.5, p.y)
-		l.visibility_range_end = 650.0
+		# A más de ~460 m el texto ya no se lee y solo suma draw calls.
+		l.visibility_range_end = 460.0
+		l.visibility_range_end_margin = 60.0
+		l.set_meta("vis_base", 460.0)
 		label_root.add_child(l)
 
 ## Rótulo plano sobre fachada (no billboard), legible desde `outward`.
@@ -544,13 +683,15 @@ func _sign_label(text: String, pos: Vector3, outward: Vector3, pixel: float, col
 	l.font_size = 96
 	l.pixel_size = pixel
 	l.modulate = col
-	l.outline_size = 10
-	l.outline_modulate = Color(0.10, 0.07, 0.05, 0.9)
+	l.outline_size = 14
+	l.outline_modulate = Color(0.08, 0.05, 0.03, 0.92)
 	var z_axis := outward.normalized()
 	var x_axis := Vector3.UP.cross(z_axis).normalized()
 	var y_axis := z_axis.cross(x_axis).normalized()
 	l.transform = Transform3D(Basis(x_axis, y_axis, z_axis), pos)
-	l.visibility_range_end = 260.0
+	l.visibility_range_end = 300.0
+	l.visibility_range_end_margin = 40.0
+	l.set_meta("vis_base", 300.0)
 	label_root.add_child(l)
 	stats["sign_labels"] += 1
 	_bump("sign_labels")
@@ -563,19 +704,27 @@ func _ribbon(pts: Array, width: float, y: float, key: String, col: Color,
 		var a: Vector2 = pts[i]
 		var b: Vector2 = pts[i + 1]
 		var dir := b - a
-		if dir.length() < 0.5:
+		var seg_len := dir.length()
+		if seg_len < 0.5:
 			continue
-		dir = dir.normalized()
+		dir = dir / seg_len
 		var side := Vector2(-dir.y, dir.x)
-		var a2 := a - dir * width * 0.28 + side * offset
-		var b2 := b + dir * width * 0.28 + side * offset
 		var s := side * width * 0.5
-		var pts4 := [Vector3(a2.x - s.x, y, a2.y - s.y), Vector3(b2.x - s.x, y, b2.y - s.y),
-			Vector3(b2.x + s.x, y, b2.y + s.y), Vector3(a2.x + s.x, y, a2.y + s.y)]
-		var uvs4: Array = []
-		for q in pts4:
-			uvs4.append(Vector2(q.x, q.z) * uv_scale)
-		_quad_lit(key, pts4, uvs4, col, Vector3.UP)
+		# Subdividir tramos largos (carreteras/ríos con nodos OSM escasos):
+		# cada sub-quad cae en su chunk y el AABB no arrastra kilómetros.
+		# Las UV son de mundo, así que la subdivisión es invisible.
+		var steps := maxi(1, int(ceil(seg_len / 220.0)))
+		for st in range(steps):
+			var pa := a.lerp(b, float(st) / float(steps))
+			var pb := a.lerp(b, float(st + 1) / float(steps))
+			var a2 := pa - dir * width * 0.28 + side * offset
+			var b2 := pb + dir * width * 0.28 + side * offset
+			var pts4 := [Vector3(a2.x - s.x, y, a2.y - s.y), Vector3(b2.x - s.x, y, b2.y - s.y),
+				Vector3(b2.x + s.x, y, b2.y + s.y), Vector3(a2.x + s.x, y, a2.y + s.y)]
+			var uvs4: Array = []
+			for q in pts4:
+				uvs4.append(Vector2(q.x, q.z) * uv_scale)
+			_quad_lit(key, pts4, uvs4, col, Vector3.UP)
 
 func _road(tags: Dictionary, pts: Array, town: Dictionary) -> void:
 	var kind: String = tags.get("highway", "residential")
@@ -1366,13 +1515,20 @@ func _building(el: Dictionary, tags: Dictionary, pts_in: Array, town: Dictionary
 			"industrial": uv_s = 0.18
 		var uvs := [Vector2(0, height * uv_s), Vector2(length * uv_s, height * uv_s),
 			Vector2(length * uv_s, 0), Vector2(0, 0)]
+		# AO/grime de zócalo por color de vértice: oscuro y cálido abajo,
+		# leve luz arriba. Mismo quad, cero vértices extra.
+		var base_col := wall_col.darkened(0.11).lerp(Color(0.42, 0.34, 0.26), 0.07)
+		var top_col := wall_col.lightened(0.03)
 		if winding > 0.0:
-			_quad_toward(wall_key, [a3, b3, b_top, a_top], uvs, wall_col,
+			_quad_toward_cols(wall_key, [a3, b3, b_top, a_top], uvs,
+				[base_col, base_col, top_col, top_col],
 				Vector3(outward2.x, 0, outward2.y))
 			_collide_quad(a3, b3, b_top, a_top)
 		else:
-			_quad_toward(wall_key, [b3, a3, a_top, b_top],
-				[uvs[1], uvs[0], uvs[3], uvs[2]], wall_col, Vector3(outward2.x, 0, outward2.y))
+			_quad_toward_cols(wall_key, [b3, a3, a_top, b_top],
+				[uvs[1], uvs[0], uvs[3], uvs[2]],
+				[base_col, base_col, top_col, top_col],
+				Vector3(outward2.x, 0, outward2.y))
 			_collide_quad(b3, a3, a_top, b_top)
 		# Zócalo de piedra y cornisa (plana: todas; a dos aguas: fachada).
 		if kind not in ["industrial", "warehouse", "greenhouse", "ruins"] \
@@ -1704,7 +1860,21 @@ func _castle(p: Vector2, ruin: bool) -> void:
 func _infill(streets: Array, offset: Vector2, cap: int) -> void:
 	# OSM apenas mapea viviendas en Calanda/Andorra: relleno procedural honesto
 	# a lo largo de las calles REALES. No son huellas OSM (ver README/créditos).
-	var placed: Array = []
+	# Hash espacial (celda 16 m): mismas comprobaciones y misma secuencia
+	# RNG que el barrido lineal, sin el O(candidatos x colocadas/obstáculos).
+	var placed_grid: Dictionary = {}    # Vector2i -> Array[Vector2]
+	var obstacle_grid: Dictionary = {}  # Vector2i -> Array[Vector3]
+	for ob in _building_obstacles:
+		var obv: Vector3 = ob
+		var reach := obv.z * 0.85 + 5.0
+		var c0 := Vector2i(floori((obv.x - reach) / 16.0), floori((obv.y - reach) / 16.0))
+		var c1 := Vector2i(floori((obv.x + reach) / 16.0), floori((obv.y + reach) / 16.0))
+		for gx in range(c0.x, c1.x + 1):
+			for gz in range(c0.y, c1.y + 1):
+				var cell := Vector2i(gx, gz)
+				if not obstacle_grid.has(cell):
+					obstacle_grid[cell] = []
+				obstacle_grid[cell].append(obv)
 	var placed_count := 0
 	var local_rng := RandomNumberGenerator.new()
 	local_rng.seed = int(offset.x) + 777
@@ -1730,19 +1900,28 @@ func _infill(streets: Array, offset: Vector2, cap: int) -> void:
 					if center.distance_to(offset) > 780.0:
 						continue
 					var ok := true
-					for other in placed:
-						if (other as Vector2).distance_to(center) < 12.5:
-							ok = false
+					var cell := Vector2i(floori(center.x / 16.0), floori(center.y / 16.0))
+					for gx in range(cell.x - 1, cell.x + 2):
+						if not ok:
 							break
+						for gz in range(cell.y - 1, cell.y + 2):
+							for other in placed_grid.get(Vector2i(gx, gz), []):
+								if (other as Vector2).distance_to(center) < 12.5:
+									ok = false
+									break
+							if not ok:
+								break
 					if ok:
-						for ob in _building_obstacles:
+						for ob in obstacle_grid.get(cell, []):
 							var obv: Vector3 = ob
 							if Vector2(obv.x, obv.y).distance_to(center) < obv.z * 0.85 + 5.0:
 								ok = false
 								break
 					if not ok:
 						continue
-					placed.append(center)
+					if not placed_grid.has(cell):
+						placed_grid[cell] = []
+					placed_grid[cell].append(center)
 					var id_value := int(center.x * 13.0 + center.y * 7.0) + placed_count * 131
 					var w := local_rng.randf_range(7.5, 11.0)
 					var dep := local_rng.randf_range(8.0, 11.5)
@@ -1849,71 +2028,230 @@ func _connecting_roads(towns: Array) -> void:
 
 # ------------------------------------------------------------------- flush
 
+func _emit_bucket(b: Dictionary, cells: Dictionary) -> void:
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = b["v"]
+	arrays[Mesh.ARRAY_NORMAL] = b["n"]
+	arrays[Mesh.ARRAY_TEX_UV] = b["uv"]
+	arrays[Mesh.ARRAY_COLOR] = b["c"]
+	arrays[Mesh.ARRAY_INDEX] = b["i"]
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var mat_key: String = b["key"]
+	var mi := MeshInstance3D.new()
+	var cell: Vector2i = b["cell"]
+	mi.name = "Mesh_" + mat_key + "_" + str(cell.x) + "_" + str(cell.y) \
+		+ "_" + str(int(b["size"]))
+	mi.mesh = mesh
+	mi.position = b["origin"]
+	mi.material_override = mats[mat_key]
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON \
+		if mat_key in SHADOW_KEYS \
+		else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if VIS_RANGE.has(mat_key):
+		mi.visibility_range_end = float(VIS_RANGE[mat_key]) \
+			+ float(b.get("vis_extra", 0.0))
+		mi.visibility_range_end_margin = 80.0
+		_ranged_nodes.append({"node": mi, "base": mi.visibility_range_end})
+	if mat_key == "water":
+		mi.extra_cull_margin = 0.25  # oleaje del shader de vértices
+	add_child(mi)
+	stats["buckets"] += 1
+	stats["mesh_nodes"] += 1
+	cells[str(b["origin"]) + "/" + str(b["size"])] = true
+
 func _flush_meshes() -> void:
 	var total_v := 0
 	var total_i := 0
+	var cells: Dictionary = {}
+	# Los chunks dispersos (<200 tris: un prop suelto en el campo) se
+	# fusionan en superceldas por material; si no, serían ~900 nodos casi
+	# vacíos. Detalle fusiona a 1024 m (su visibility_range se alarga en
+	# la semidiagonal extra), estructura/planos a 2048 m.
+	var merged: Dictionary = {}
 	for full_key in buckets.keys():
 		var b: Dictionary = buckets[full_key]
 		var vcount: int = (b["v"] as PackedVector3Array).size()
 		if vcount == 0:
 			continue
 		total_v += vcount
-		total_i += (b["i"] as PackedInt32Array).size()
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = b["v"]
-		arrays[Mesh.ARRAY_NORMAL] = b["n"]
-		arrays[Mesh.ARRAY_TEX_UV] = b["uv"]
-		arrays[Mesh.ARRAY_COLOR] = b["c"]
-		arrays[Mesh.ARRAY_INDEX] = b["i"]
-		var mesh := ArrayMesh.new()
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		var mat_key := String(full_key).split("@")[0]
-		var mi := MeshInstance3D.new()
-		mi.name = "Mesh_" + String(full_key).replace("@", "_")
-		mi.mesh = mesh
-		mi.material_override = mats[mat_key]
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON \
-			if mat_key in ["wall", "brick", "stone", "roof", "industrial"] \
-			else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		add_child(mi)
-		stats["buckets"] += 1
+		var icount: int = (b["i"] as PackedInt32Array).size()
+		total_i += icount
+		var mat_key: String = b["key"]
+		var super_size := 1024.0 if VIS_RANGE.has(mat_key) else 2048.0
+		if icount >= 600 or super_size <= float(b["size"]):
+			_emit_bucket(b, cells)
+			continue
+		var origin: Vector3 = b["origin"]
+		var scx := floori(origin.x / super_size)
+		var scz := floori(origin.z / super_size)
+		var gkey := mat_key + "@" + str(scx) + "," + str(scz)
+		if not merged.has(gkey):
+			merged[gkey] = {"v": PackedVector3Array(), "n": PackedVector3Array(),
+				"uv": PackedVector2Array(), "c": PackedColorArray(),
+				"i": PackedInt32Array(), "key": mat_key,
+				"cell": Vector2i(scx, scz), "size": super_size,
+				"vis_extra": (super_size - float(b["size"])) * 0.71,
+				"origin": Vector3((float(scx) + 0.5) * super_size, 0.0,
+					(float(scz) + 0.5) * super_size)}
+		var g: Dictionary = merged[gkey]
+		var base: int = g["v"].size()
+		var offset: Vector3 = origin - (g["origin"] as Vector3)
+		# Ojo: mutar vía g["v"].append() (subscript) sí escribe en el
+		# Dictionary; con cast o variable local se copia el PackedArray.
+		for vert in b["v"]:
+			g["v"].append(vert + offset)
+		g["n"].append_array(b["n"])
+		g["uv"].append_array(b["uv"])
+		g["c"].append_array(b["c"])
+		for idx in b["i"]:
+			g["i"].append(base + int(idx))
+	for gkey in merged.keys():
+		_emit_bucket(merged[gkey], cells)
 	stats["verts"] = total_v
 	stats["tris"] = total_i / 3
+	stats["chunks"] = cells.size()
+	# Liberar los arrays CPU de generación (~decenas de MB en web): las
+	# mallas ya copiaron los datos a la RenderingServer.
+	buckets.clear()
 
-func _instance_color_mat(col: Color, rough: float = 0.95) -> StandardMaterial3D:
+## Material compartido para MultiMesh con color de vértice x tinte de
+## instancia (antes se creaba uno por pueblo/parte).
+func _instance_color_mat(rough: float = 0.95) -> StandardMaterial3D:
 	var m := MaterialsFactory.solid(Color.WHITE, rough)
 	m.vertex_color_use_as_albedo = true
-	m.albedo_color = col
 	return m
 
-func _make_multimesh(mesh: Mesh, transforms: Array, y_offsets: Array, col: Color,
+## Fusiona primitivas desplazadas en una ArrayMesh con color de vértice:
+## tronco+copa de árbol y poste+brazo+cabeza de farola pasan de 2-4 draw
+## calls por chunk a 1. parts = [[PrimitiveMesh, offset, Color], ...]
+func _merged_primitive_mesh(parts: Array) -> ArrayMesh:
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var colors := PackedColorArray()
+	var indices := PackedInt32Array()
+	for part in parts:
+		var src: Array = (part[0] as PrimitiveMesh).get_mesh_arrays()
+		var pv: PackedVector3Array = src[Mesh.ARRAY_VERTEX]
+		var pn: PackedVector3Array = src[Mesh.ARRAY_NORMAL]
+		var offset: Vector3 = part[1]
+		var col: Color = part[2]
+		var grad := float(part[3]) if part.size() > 3 else 0.0
+		var y_min := INF
+		var y_max := -INF
+		if grad > 0.0:
+			for v in pv:
+				y_min = minf(y_min, v.y)
+				y_max = maxf(y_max, v.y)
+		var base := verts.size()
+		for i in range(pv.size()):
+			verts.append(pv[i] + offset)
+			normals.append(pn[i])
+			var c := col
+			if grad > 0.0 and y_max > y_min:
+				var t := (pv[i].y - y_min) / (y_max - y_min)
+				var f := 1.0 - grad + grad * 1.35 * t
+				c = Color(col.r * f, col.g * f, col.b * f)
+			colors.append(c)
+		var pi = src[Mesh.ARRAY_INDEX]
+		if pi is PackedInt32Array and not (pi as PackedInt32Array).is_empty():
+			for idx in pi:
+				indices.append(base + int(idx))
+		else:
+			for i in range(pv.size()):
+				indices.append(base + i)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+## Instancia `transforms` (mundo) agrupadas por chunk: un MultiMesh por
+## celda con origen en su centro, AABB propio y visibility_range según
+## tipo. El tinte por instancia se conserva (use_colors).
+func _make_multimesh(mesh: Mesh, transforms: Array, mat: Material,
 		kind: String, shadow: bool, parent: Node3D) -> void:
 	if transforms.is_empty():
 		return
-	var mm := MultiMesh.new()
-	mm.transform_format = MultiMesh.TRANSFORM_3D
-	mm.use_colors = true
-	mm.mesh = mesh
-	mm.instance_count = transforms.size()
-	for i in range(transforms.size()):
-		var t: Transform3D = transforms[i]
-		var local := Transform3D(Basis.IDENTITY, Vector3(0, float(y_offsets[0]), 0))
-		mm.set_instance_transform(i, t * local)
-		var tint := 0.88 + 0.24 * _h01(i * 37 + transforms.size(), 99)
-		mm.set_instance_color(i, Color(tint, tint, tint))
-	var mmi := MultiMeshInstance3D.new()
-	mmi.multimesh = mm
-	mmi.material_override = _instance_color_mat(col) if kind != "grass" else mats["grass"]
-	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if shadow \
-		else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	parent.add_child(mmi)
-	_veg_multimeshes.append({"mm": mm, "full": transforms.size(), "kind": kind})
+	var size := 320.0 if kind == "grass" else CHUNK_SIZE
+	var vis := VIS_TREE
 	if kind == "grass":
-		_grass_nodes.append(mmi)
+		vis = VIS_GRASS
+	elif kind == "lamp" or kind == "lamp_bulb":
+		vis = VIS_LAMP
+	var by_cell: Dictionary = {}
+	for t in transforms:
+		var tr: Transform3D = t
+		var cell := Vector2i(floori(tr.origin.x / size), floori(tr.origin.z / size))
+		if not by_cell.has(cell):
+			by_cell[cell] = []
+		by_cell[cell].append(tr)
+	# Celdas con pocas instancias (olivos sueltos) se fusionan en
+	# superceldas del doble de lado; el visibility_range crece en la
+	# semidiagonal extra para no esconder instancias cercanas al jugador.
+	var groups: Array = []  # {list, origin, size, vis}
+	var super_groups: Dictionary = {}
+	var super_size := size * 2.0
+	for cell in by_cell.keys():
+		var list: Array = by_cell[cell]
+		var origin := Vector3((float(cell.x) + 0.5) * size, 0.0,
+			(float(cell.y) + 0.5) * size)
+		if list.size() >= 20:
+			groups.append({"list": list, "origin": origin, "size": size, "vis": vis})
+			continue
+		var scell := Vector2i(floori(origin.x / super_size),
+			floori(origin.z / super_size))
+		if not super_groups.has(scell):
+			super_groups[scell] = []
+		super_groups[scell].append_array(list)
+	for scell in super_groups.keys():
+		groups.append({"list": super_groups[scell],
+			"origin": Vector3((float(scell.x) + 0.5) * super_size, 0.0,
+				(float(scell.y) + 0.5) * super_size),
+			"size": super_size, "vis": vis + (super_size - size) * 0.71})
+	for grp in groups:
+		var list: Array = grp["list"]
+		var origin: Vector3 = grp["origin"]
+		var gsize: float = grp["size"]
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.use_colors = true
+		mm.mesh = mesh
+		mm.instance_count = list.size()
+		for i in range(list.size()):
+			var t: Transform3D = list[i]
+			mm.set_instance_transform(i,
+				Transform3D(t.basis, t.origin - origin))
+			var tint := 0.88 + 0.24 * _h01(i * 37 + list.size(), 99)
+			mm.set_instance_color(i, Color(tint, tint, tint))
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = "MM_" + kind + "_" + str(stats["mm_nodes"])
+		mmi.multimesh = mm
+		mmi.position = origin
+		mmi.material_override = mat
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if shadow \
+			else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.custom_aabb = AABB(Vector3(-gsize * 0.5 - 8.0, -1.0, -gsize * 0.5 - 8.0),
+			Vector3(gsize + 16.0, 18.0, gsize + 16.0))
+		mmi.visibility_range_end = float(grp["vis"])
+		mmi.visibility_range_end_margin = 60.0
+		_ranged_nodes.append({"node": mmi, "base": mmi.visibility_range_end})
+		parent.add_child(mmi)
+		if kind == "lamp_bulb":
+			# Para que main pueda apagar las bombillas de día si quiere.
+			mmi.add_to_group("lamp_bulbs")
+		stats["mm_nodes"] += 1
+		_veg_multimeshes.append({"mm": mm, "full": list.size(), "kind": kind})
+		if kind == "grass":
+			_grass_nodes.append(mmi)
 
 func _flush_vegetation() -> void:
-	# Árboles diferenciados por pueblo (culling) y tipo.
+	# Árboles por tipo, tronco+copa fusionados (1 draw/chunk en vez de 2).
 	var trunk := CylinderMesh.new()
 	trunk.top_radius = 0.15; trunk.bottom_radius = 0.30; trunk.height = 2.7
 	trunk.radial_segments = 6
@@ -1928,32 +2266,31 @@ func _flush_vegetation() -> void:
 	var pine_canopy := CylinderMesh.new()
 	pine_canopy.top_radius = 0.06; pine_canopy.bottom_radius = 1.55; pine_canopy.height = 5.2
 	pine_canopy.radial_segments = 8
-	var tree_defs := {
-		"plaza": [trunk, 1.35, Color(0.38, 0.28, 0.19), canopy, 3.7, Color(0.34, 0.50, 0.28)],
-		"olive": [olive_trunk, 0.75, Color(0.42, 0.34, 0.26), olive_canopy, 2.35, Color(0.45, 0.55, 0.38)],
-		"pine": [trunk, 1.35, Color(0.36, 0.26, 0.18), pine_canopy, 4.6, Color(0.20, 0.38, 0.24)],
+	# El 4o elemento de cada parte es el degradado vertical (AO de copa:
+	# oscuro abajo, luz arriba) horneado en el color de vértice.
+	var tree_meshes := {
+		"plaza": _merged_primitive_mesh([
+			[trunk, Vector3(0, 1.35, 0), Color(0.38, 0.28, 0.19), 0.18],
+			[canopy, Vector3(0, 3.7, 0), Color(0.34, 0.50, 0.28), 0.34]]),
+		"olive": _merged_primitive_mesh([
+			[olive_trunk, Vector3(0, 0.75, 0), Color(0.42, 0.34, 0.26), 0.18],
+			[olive_canopy, Vector3(0, 2.35, 0), Color(0.45, 0.55, 0.38), 0.30]]),
+		"pine": _merged_primitive_mesh([
+			[trunk, Vector3(0, 1.35, 0), Color(0.36, 0.26, 0.18), 0.18],
+			[pine_canopy, Vector3(0, 4.6, 0), Color(0.20, 0.38, 0.24), 0.30]]),
 	}
+	var tree_mat := _instance_color_mat(0.95)
 	var total_trees := 0
 	for reg in trees_by_region.keys():
-		for kind in tree_defs.keys():
+		for kind in tree_meshes.keys():
 			var transforms: Array = trees_by_region[reg].get(kind, [])
 			if transforms.is_empty():
 				continue
 			total_trees += transforms.size()
-			var def: Array = tree_defs[kind]
-			# El tronco/copa se desplazan en Y escalado por la instancia.
-			var scaled_trunk: Array = []
-			var scaled_canopy: Array = []
-			for t in transforms:
-				var sy: float = (t as Transform3D).basis.get_scale().y
-				scaled_trunk.append(Transform3D((t as Transform3D).basis,
-					(t as Transform3D).origin + Vector3(0, float(def[1]) * sy, 0)))
-				scaled_canopy.append(Transform3D((t as Transform3D).basis,
-					(t as Transform3D).origin + Vector3(0, float(def[4]) * sy, 0)))
-			_make_multimesh(def[0], scaled_trunk, [0.0], def[2], "tree", true, vegetation)
-			_make_multimesh(def[3], scaled_canopy, [0.0], def[5], "tree", true, vegetation)
+			_make_multimesh(tree_meshes[kind], transforms, tree_mat,
+				"tree", true, vegetation)
 	stats["trees"] = total_trees
-	# Hierba de huerta: quads cruzados con alfa, instanciados por pueblo.
+	# Hierba de huerta: quads cruzados con alfa, instanciados por chunk.
 	if stats["grass"] > 0:
 		var verts := PackedVector3Array()
 		var normals := PackedVector3Array()
@@ -1979,9 +2316,11 @@ func _flush_vegetation() -> void:
 		var grass_mesh := ArrayMesh.new()
 		grass_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 		for reg in grass_by_region.keys():
-			_make_multimesh(grass_mesh, grass_by_region[reg], [0.0], Color.WHITE,
+			_make_multimesh(grass_mesh, grass_by_region[reg], mats["grass"],
 				"grass", false, vegetation)
-	# Farolas con brazo hacia la calzada, instanciadas por pueblo.
+	# Farolas: poste+brazo+cabeza fusionados y bombilla emisiva aparte
+	# (2 draws/chunk en vez de 4 por pueblo; sin sombra: poste fino, la
+	# sombra apenas se lee y costaba un pase entero por parte).
 	var pole := CylinderMesh.new()
 	pole.top_radius = 0.07; pole.bottom_radius = 0.10; pole.height = 5.6; pole.radial_segments = 6
 	var arm := BoxMesh.new()
@@ -1990,40 +2329,38 @@ func _flush_vegetation() -> void:
 	head.size = Vector3(0.34, 0.14, 0.62)
 	var bulb := SphereMesh.new()
 	bulb.radius = 0.17; bulb.height = 0.34; bulb.radial_segments = 8; bulb.rings = 4
+	var lamp_mesh := _merged_primitive_mesh([
+		[pole, Vector3(0, 2.8, 0), Color(0.20, 0.21, 0.23)],
+		[arm, Vector3(0, 5.55, 0.70), Color(0.20, 0.21, 0.23)],
+		[head, Vector3(0, 5.52, 1.42), Color(0.24, 0.25, 0.27)]])
+	var bulb_mesh := _merged_primitive_mesh([
+		[bulb, Vector3(0, 5.40, 1.42), Color(1.0, 0.82, 0.48)]])
+	var lamp_mat := _instance_color_mat(0.55)
+	lamp_mat.metallic = 0.4
+	var bulb_mat := _instance_color_mat(0.4)
+	bulb_mat.emission_enabled = true
+	bulb_mat.emission = Color.WHITE
+	bulb_mat.emission_energy_multiplier = 0.7
+	# La emisión debe seguir el color de vértice de la bombilla.
+	bulb_mat.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
 	for reg in lamps_by_region.keys():
 		var transforms: Array = lamps_by_region[reg]
 		if transforms.is_empty():
 			continue
-		var parts := [
-			[pole, Vector3(0, 2.8, 0), Color(0.20, 0.21, 0.23)],
-			[arm, Vector3(0, 5.55, 0.70), Color(0.20, 0.21, 0.23)],
-			[head, Vector3(0, 5.52, 1.42), Color(0.24, 0.25, 0.27)],
-			[bulb, Vector3(0, 5.40, 1.42), Color(1.0, 0.82, 0.48)],
-		]
-		for part in parts:
-			var mm := MultiMesh.new()
-			mm.transform_format = MultiMesh.TRANSFORM_3D
-			mm.mesh = part[0]
-			mm.instance_count = transforms.size()
-			for i in range(transforms.size()):
-				var t: Transform3D = transforms[i]
-				mm.set_instance_transform(i, t * Transform3D(Basis.IDENTITY, part[1]))
-			var mmi := MultiMeshInstance3D.new()
-			mmi.multimesh = mm
-			mmi.material_override = MaterialsFactory.solid(part[2], 0.55, 0.4,
-				0.7 if part[0] == bulb else 0.0)
-			add_child(mmi)
+		_make_multimesh(lamp_mesh, transforms, lamp_mat, "lamp", false, self)
+		_make_multimesh(bulb_mesh, transforms, bulb_mat, "lamp_bulb", false, self)
 
 func _flush_collision() -> void:
-	if collision_faces.is_empty():
-		return
-	var body := StaticBody3D.new()
-	body.name = "BuildingsBody"
-	var shape := CollisionShape3D.new()
-	var concave := ConcavePolygonShape3D.new()
-	concave.set_faces(collision_faces)
-	shape.shape = concave
-	body.add_child(shape)
-	add_child(body)
-	print("WorldBuilder: ", stats, " collision_faces=", collision_faces.size() / 3,
-		" vegetation=", vegetation_counts())
+	stats["collision_faces"] = collision_faces.size() / 3
+	if not collision_faces.is_empty():
+		var body := StaticBody3D.new()
+		body.name = "BuildingsBody"
+		var shape := CollisionShape3D.new()
+		var concave := ConcavePolygonShape3D.new()
+		concave.set_faces(collision_faces)
+		shape.shape = concave
+		body.add_child(shape)
+		add_child(body)
+		stats["collision_shapes"] += 1
+	stats["draw_est"] = stats["mesh_nodes"] + stats["mm_nodes"] \
+		+ stats["labels"] + stats["sign_labels"]

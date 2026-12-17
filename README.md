@@ -10,7 +10,7 @@ las tres.
 
 ![Logo](assets/logo.svg)
 
-## Estado honesto: v3 + personajes Kenney CC0
+## Estado honesto: v3.1 pulido + personajes Kenney CC0
 
 La v1 fue la base jugable; la **v2** fue el paquete de edificios, personajes
 y gameplay; la **v3** añade jugabilidad móvil completa, agua/barca, fiestas,
@@ -87,6 +87,15 @@ estilizado:
   - **Vehículos nuevos**: quad de la huerta, tractor de La Calandina, camión
     de bomberos con manguera de agua jugable y autoescuela con examen por
     aros y conos.
+- **Pulido v3.1** (sin contenido nuevo): mundo por chunks de 512 m con
+  LOD por distancia (primitivas/frame en Plaza −80 % medido en Xvfb,
+  draw calls 168→234), materiales con desgaste, luz/sombras ajustadas,
+  cámara con colisión esférica e inercia, conducción con topes por
+  vehículo y giro progresivo, NPC con anti-atasco y LOD de animación,
+  accesorios Kenney anclados a huesos, barca amarrada al muelle,
+  fiestas sin solapar, clima que arranca sorteado y no llueve en
+  interiores, examen de autoescuela solo en coche y ajustes de
+  accesibilidad (reducir movimiento, vibración) en Controles móviles.
 - Sin verificación visual en la máquina de construcción (headless, sin GPU):
   el aspecto final hay que juzgarlo en un PC/móvil real.
 
